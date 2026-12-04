@@ -109,6 +109,46 @@ internal static class KumiryoConfigTests
             !KumiryoInstaller.ShouldOffer(new() { Executable = "kumiryo.exe", Version = "0.2.5" }) &&
             !KumiryoInstaller.ShouldOffer(new() { Executable = "kumiryo.exe", Version = "0.2.6" }),
             "安装提示仅针对未安装和低于内置版本的客户端");
+        VerifyVersion026(check);
+    }
+    private static void VerifyVersion026(Action<bool, string> check)
+    {
+        var template = KumiryoConfigPlan.Embedded("0.2.6");
+        var preferences = Fixture(template);
+        var config = KumiryoConfigPlan.Settings(preferences);
+        var appSettings = (JsonObject)config["appSettingProps"]!;
+        appSettings["homeServiceCheckEnabled"] = false;
+        var network = (JsonObject)config["networkProps"]!;
+        network["desktopBypassPrivateRoute"] = true;
+        network["desktopBypassPrivateRouteAddress"] = new JsonArray("192.0.2.0/24", "198.51.100.0/24");
+        config["globalAddedRules"] = new JsonArray(new JsonObject { ["value"] = "DOMAIN,fixture.invalid,DIRECT" });
+        preferences["flutter.config"] = config.ToJsonString();
+
+        var merged = KumiryoConfigPlan.Settings(KumiryoConfigPlan.Merge(preferences, template));
+        var captured = KumiryoConfigPlan.Capture(preferences.ToJsonString(), "0.2.6");
+        var previousTemplate = KumiryoConfigPlan.Embedded("0.2.5");
+        var upgraded = KumiryoConfigPlan.ForTargetVersion(previousTemplate, "0.2.6");
+        check(template.SourceVersion == "0.2.6" &&
+            !template.Settings["networkProps"]!.AsObject().ContainsKey("autoSetSystemDns") &&
+            !template.Settings["proxiesStyleProps"]!.AsObject().ContainsKey("iconStyle") &&
+            !template.Settings["proxiesStyleProps"]!.AsObject().ContainsKey("type"),
+            "0.2.6 内置模板使用新版字段集");
+        check(JsonNode.DeepEquals(appSettings["homeServiceCheckEnabled"], merged["appSettingProps"]!["homeServiceCheckEnabled"]) &&
+            JsonNode.DeepEquals(network["desktopBypassPrivateRoute"], merged["networkProps"]!["desktopBypassPrivateRoute"]) &&
+            JsonNode.DeepEquals(network["desktopBypassPrivateRouteAddress"], merged["networkProps"]!["desktopBypassPrivateRouteAddress"]),
+            "0.2.6 合并保留首页检查和 TUN 绕过设置");
+        check(!captured.Settings["networkProps"]!.AsObject().ContainsKey("autoSetSystemDns") &&
+            !captured.Settings["proxiesStyleProps"]!.AsObject().ContainsKey("iconStyle") &&
+            !captured.Settings["proxiesStyleProps"]!.AsObject().ContainsKey("type") &&
+            KumiryoConfigPlan.Differences(config, captured).Count == 0,
+            "0.2.6 本机模板不捕获已移除字段且预览无差异");
+        check(upgraded.SourceVersion == "0.2.6" &&
+            !upgraded.Settings["proxiesStyleProps"]!.AsObject().ContainsKey("iconStyle") &&
+            !upgraded.Settings["proxiesStyleProps"]!.AsObject().ContainsKey("type"),
+            "已保存的 0.2.5 模板可安全适配 0.2.6");
+        var invalid = KumiryoConfigPlan.Embedded("0.2.6");
+        invalid.Settings["appSettingProps"]!["homeServiceCheckEnabled"] = "false";
+        Reject(() => KumiryoConfigPlan.Validate(invalid), check, "0.2.6 拒绝错误类型的首页检查开关");
     }
     private static void Reject(Action run, Action<bool, string> check, string message)
     { try { run(); } catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException) { check(true, message); return; } throw new Exception("未拒绝：" + message); }
