@@ -113,8 +113,7 @@ public static class KumiryoConfigPlan
         var template = new KumiryoTemplate { SourceVersion = version };
         foreach (var module in Modules)
             template.Settings[module.Key] = config[module.Key]?.DeepClone() ?? throw new InvalidDataException("配置缺少模块：" + module.Name);
-        if (version == KumiryoInstaller.Version && template.Settings["networkProps"] is JsonObject network)
-            network.Remove("autoSetSystemDns");
+        RemoveUnsupportedFields(template);
         Validate(template); return template;
     }
     public static KumiryoTemplate Embedded(string? targetVersion = null)
@@ -123,13 +122,33 @@ public static class KumiryoConfigPlan
         var template = JsonSerializer.Deserialize<KumiryoTemplate>(stream, Contract.Json) ?? throw new InvalidDataException("内置模板无效。");
         if (targetVersion != "0.2.4")
         {
-            template.SourceVersion = KumiryoInstaller.Version;
-            template.Name = "内置 Kumiryo 0.2.5 设置";
+            template.SourceVersion = targetVersion == "0.2.6" ? targetVersion : KumiryoInstaller.Version;
+            template.Name = $"内置 Kumiryo {template.SourceVersion} 设置";
             template.PreserveExistingRules = true;
             template.PreserveDnsSelection = true;
-            ((JsonObject)template.Settings["networkProps"]!).Remove("autoSetSystemDns");
+            RemoveUnsupportedFields(template);
         }
         Validate(template); return template;
+    }
+    public static KumiryoTemplate ForTargetVersion(KumiryoTemplate template, string? targetVersion)
+    {
+        if (targetVersion != "0.2.6" || template.SourceVersion != "0.2.5") return template;
+        var upgraded = JsonSerializer.Deserialize<KumiryoTemplate>(JsonSerializer.Serialize(template, Contract.Json), Contract.Json)
+            ?? throw new InvalidDataException("Kumiryo 设置模板无法迁移。");
+        upgraded.SourceVersion = targetVersion;
+        RemoveUnsupportedFields(upgraded);
+        Validate(upgraded);
+        return upgraded;
+    }
+    private static void RemoveUnsupportedFields(KumiryoTemplate template)
+    {
+        if ((template.SourceVersion is "0.2.5" or "0.2.6") && template.Settings["networkProps"] is JsonObject network)
+            network.Remove("autoSetSystemDns");
+        if (template.SourceVersion == "0.2.6" && template.Settings["proxiesStyleProps"] is JsonObject style)
+        {
+            style.Remove("iconStyle");
+            style.Remove("type");
+        }
     }
     public static void Validate(KumiryoTemplate template)
     {
@@ -147,11 +166,11 @@ public static class KumiryoConfigPlan
             foreach (var rule in rules)
                 if (rule is not JsonObject obj || obj["value"] is not JsonValue v || !v.TryGetValue<string>(out var text) || text.Length > 4096 || text.Contains('\n')) throw new InvalidDataException("自定义规则结构无效。");
         }
-        if (template.SourceVersion == KumiryoInstaller.Version)
+        if (template.SourceVersion is "0.2.5" or "0.2.6")
         {
             var network = (JsonObject)template.Settings["networkProps"]!;
             if (network.ContainsKey("autoSetSystemDns"))
-                throw new InvalidDataException("Kumiryo 0.2.5 模板不支持旧的自动设置系统 DNS 字段。");
+                throw new InvalidDataException($"Kumiryo {template.SourceVersion} 模板不支持旧的自动设置系统 DNS 字段。");
             if (network.ContainsKey("desktopBypassPrivateRoute") &&
                 (network["desktopBypassPrivateRoute"] is not JsonValue flag || !flag.TryGetValue<bool>(out _)))
                 throw new InvalidDataException("TUN 绕过局域网的开关必须为布尔值。");
@@ -159,6 +178,16 @@ public static class KumiryoConfigPlan
                 (network["desktopBypassPrivateRouteAddress"] is not JsonArray addresses ||
                  addresses.Any(x => x is not JsonValue item || !item.TryGetValue<string>(out _))))
                 throw new InvalidDataException("TUN 绕过地址必须为字符串列表。");
+        }
+        if (template.SourceVersion == "0.2.6")
+        {
+            var settings = (JsonObject)template.Settings["appSettingProps"]!;
+            if (settings["homeServiceCheckEnabled"] is not null &&
+                (settings["homeServiceCheckEnabled"] is not JsonValue enabled || !enabled.TryGetValue<bool>(out _)))
+                throw new InvalidDataException("首页服务检查开关必须为布尔值。");
+            var style = (JsonObject)template.Settings["proxiesStyleProps"]!;
+            if (style.ContainsKey("iconStyle") || style.ContainsKey("type"))
+                throw new InvalidDataException("Kumiryo 0.2.6 模板不能包含已移除的节点样式字段。");
         }
         CheckSecrets(template.Settings, "");
         if (JsonSerializer.Serialize(template, Contract.Json).Length > 1024 * 1024) throw new InvalidDataException("模板过大。");

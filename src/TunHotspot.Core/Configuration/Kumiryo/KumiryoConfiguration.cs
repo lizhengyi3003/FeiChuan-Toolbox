@@ -14,20 +14,30 @@ public static class KumiryoConfiguration
     {
         string? executable = ProcessSecurity.Processes().FirstOrDefault(x => x.Name.Equals("kumiryo.exe", StringComparison.OrdinalIgnoreCase) && x.Path.Length > 0)?.Path;
         if (executable is null)
+        {
             foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
-            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
             {
-                using var root = RegistryKey.OpenBaseKey(hive, view); using var apps = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
-                foreach (var name in apps?.GetSubKeyNames() ?? [])
+                foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
                 {
-                    using var app = apps!.OpenSubKey(name); string label = app?.GetValue("DisplayName") as string ?? "";
-                    if (!label.StartsWith("Kumiryo", StringComparison.OrdinalIgnoreCase)) continue;
-                    string install = app?.GetValue("InstallLocation") as string ?? "";
-                    string candidate = Path.Combine(install, "kumiryo.exe"); if (File.Exists(candidate)) executable ??= candidate;
+                    using var root = RegistryKey.OpenBaseKey(hive, view);
+                    using var apps = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+                    foreach (var name in apps?.GetSubKeyNames() ?? [])
+                    {
+                        using var app = apps!.OpenSubKey(name);
+                        string label = app?.GetValue("DisplayName") as string ?? "";
+                        if (!label.StartsWith("Kumiryo", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string install = app?.GetValue("InstallLocation") as string ?? "";
+                        string candidate = Path.Combine(install, "kumiryo.exe");
+                        if (File.Exists(candidate))
+                            executable ??= candidate;
+                    }
                 }
             }
+        }
         executable ??= new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.LocalApplicationData }.Select(x => Path.Combine(Environment.GetFolderPath(x), x == Environment.SpecialFolder.LocalApplicationData ? "Programs\\Kumiryo\\kumiryo.exe" : "Kumiryo\\kumiryo.exe")).FirstOrDefault(File.Exists) ?? "";
-        return new() { Preferences = DefaultPreferences, Executable = executable, Version = File.Exists(executable) ? FileVersionInfo.GetVersionInfo(executable).ProductVersion ?? "" : "未安装" };
+        string version = File.Exists(executable) ? FileVersionInfo.GetVersionInfo(executable).ProductVersion?.Trim() ?? "" : "未安装";
+        return new() { Preferences = DefaultPreferences, Executable = executable, Version = version };
     }
     public static void ValidateTarget(KumiryoTarget target, bool executable = true)
     {
@@ -157,6 +167,7 @@ public static class KumiryoConfiguration
     {
         string path = Path.Combine(Root, "template.json");
         var template = File.Exists(path) ? Contract.Decode<KumiryoTemplate>(KumiryoPrivateFiles.Read(path)) : KumiryoConfigPlan.Embedded(targetVersion);
+        template = KumiryoConfigPlan.ForTargetVersion(template, targetVersion);
         KumiryoConfigPlan.Validate(template); return template;
     }
     public static void SaveTemplate(KumiryoTemplate template)
