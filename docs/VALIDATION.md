@@ -4,7 +4,7 @@
 
 ## 1.6.6 候选验证
 
-- 本地工作区构建的 1.6.6 候选包通过 730 个运行文件和 731 个便携文件校验。Windows Sandbox 联网读取独立模板目录序号 2，验证目录签名、模板摘要及 95 条规则，再从沙盒用户数据缓存离线读取并比对哈希。证据位于本机 `artifacts/reports/tests/sandbox-kumiryo-template-5f2d7a362b4a4c14a0e2d7aea1a3dff8/output/template-catalog-sandbox.json`。候选元数据记录 `sourceDirty=true`，不作为正式发布包。
+- 提交 `df20b4e2d00cf23bf4fa11073058818006d6c164` 的本地 1.6.6 候选包通过 730 个运行文件和 731 个便携文件校验，`sourceDirty=false`。安装器 SHA-256 为 `0d690bc580abe6a879430ac359eb427142957e2b41bf1a39d8a79e7592a41daf`，便携包 SHA-256 为 `6fb9b49edb73bc7dd2bdd89e149bf527653d637a293a7111718eb7e44c8d7482`。SBOM、WinGet/Scoop 清单、包校验文件通过检查。Windows Sandbox 联网读取独立模板目录序号 2，验证目录签名、模板摘要及 95 条规则，再从沙盒用户数据缓存离线读取并比对哈希。证据位于本机 `artifacts/reports/tests/sandbox-kumiryo-template-b69e2bfd9b8d4db9bf99718193320bb2/output/template-catalog-sandbox.json`。本地候选仍由正式标签工作流重新生成。
 - 模板目录专项通过 7 项测试，覆盖备用镜像、重定向拒绝、签名缓存、篡改拒绝、防回滚、自定义模板优先级和清除自定义覆盖。仓库结构/文档、工作流语法、工作区密钥历史及依赖审计检查通过。
 - 本机 `test.ps1` 在隔离 HKCU 启动项测试处因当前账户无权创建测试注册表键而停止；该主机限制未由跳过产品逻辑来规避。Windows CI 仍须对 PR 提交运行完整功能测试。
 - 正式安装器和便携包由已合并到 `main` 的版本标签工作流构建。云端发布环境需所有者人工批准；本地候选包未上传为正式附件。
