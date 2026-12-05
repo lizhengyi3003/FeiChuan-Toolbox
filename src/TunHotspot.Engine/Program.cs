@@ -27,6 +27,23 @@ internal static class Program
                 if(!Contract.Elevated)throw new UnauthorizedAccessException("更新自身机器采集组件需要 UAC。");
                 await ComponentInstaller.Install(Contract.Sid);Console.WriteLine(Contract.Encode(new{Updated=true,Version=Contract.ProductVersion}));return 0;
             }
+            if ((args.Length == 2 || args.Length == 3) && args[0] == "--kumiryo-template-check" &&
+                (args.Length == 2 || args[2] == "--offline"))
+            {
+                var result = await KumiryoTemplateCatalog.CreateDefault().ResolveAsync(
+                    args[1], args.Length == 3);
+                Console.WriteLine(Contract.Encode(new
+                {
+                    ClientVersion = result.Template.SourceVersion,
+                    result.Sequence,
+                    result.CatalogHash,
+                    TemplateHash = KumiryoConfigPlan.TemplateHash(result.Template),
+                    Rules = (result.Template.Settings["globalAddedRules"] as System.Text.Json.Nodes.JsonArray)?.Count ?? 0,
+                    result.FromCache,
+                    result.Source
+                }));
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--kumiryo-check")
             {
                 var target = KumiryoConfiguration.Discover();

@@ -1,4 +1,7 @@
 using System.Text;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using TunHotspot.Core;
 
@@ -7,6 +10,7 @@ internal static class KumiryoConfigTests
     public static async Task Run(string testRoot, Action<bool, string> check)
     {
         var template = KumiryoConfigPlan.Embedded("0.2.4");
+        await VerifyTemplateCatalog(testRoot, check);
         VerifyCurrentVersion(check);
         var previewRoundTrip = Contract.Decode<KumiryoPreview>(Contract.Encode(new KumiryoPreview { NeedsAdministrator = true }));
         check(previewRoundTrip.NeedsAdministrator && !previewRoundTrip.CanApply, "管理员核验状态往返后仍要求授权，不误标普通预检通过");
@@ -78,6 +82,25 @@ internal static class KumiryoConfigTests
             if (Directory.Exists(full)) Directory.Delete(full, true);
         }
     }
+    public static async Task RunTemplateCatalogOnly(string testRoot, Action<bool, string> check)
+    {
+        await VerifyTemplateCatalog(testRoot, check);
+        KumiryoConfiguration.FixtureRoot.Value = Path.Combine(testRoot, "saved-template-preferences");
+        try
+        {
+            var embedded = KumiryoConfigPlan.Embedded("0.2.4");
+            KumiryoConfiguration.SaveTemplate(embedded);
+            check(KumiryoConfiguration.SavedTemplate("0.2.4")?.SourceVersion == "0.2.4",
+                "本机自定义模板独立于官方目录缓存保存并保持用户优先级");
+            KumiryoConfiguration.ClearSavedTemplate();
+            check(KumiryoConfiguration.SavedTemplate("0.2.4") is null,
+                "切回内置/官方模板时仅清除本机自定义覆盖文件");
+        }
+        finally
+        {
+            KumiryoConfiguration.FixtureRoot.Value = null;
+        }
+    }
     private static void VerifyCurrentVersion(Action<bool, string> check)
     {
         var template = KumiryoConfigPlan.Embedded("0.2.5");
@@ -110,6 +133,122 @@ internal static class KumiryoConfigTests
             !KumiryoInstaller.ShouldOffer(new() { Executable = "kumiryo.exe", Version = "0.2.6" }),
             "安装提示仅针对未安装和低于内置版本的客户端");
         VerifyVersion026(check);
+    }
+    private static async Task VerifyTemplateCatalog(string testRoot, Action<bool, string> check)
+    {
+        using var signingKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string publicKey = Convert.ToBase64String(signingKey.ExportSubjectPublicKeyInfo());
+        var template = KumiryoConfigPlan.Embedded("0.2.6");
+        byte[] templateBytes = JsonSerializer.SerializeToUtf8Bytes(template, Contract.Json);
+        string templateHash = Convert.ToHexString(SHA256.HashData(templateBytes)).ToLowerInvariant();
+        var current = SignCatalog(signingKey, 2, templateHash);
+        var stale = SignCatalog(signingKey, 1, templateHash);
+        var firstMirror = new Uri("https://raw.githubusercontent.com/lizhengyi3003/FeiChuan-Toolbox-Kumiryo-Templates/test-mirror/");
+        var secondMirror = new Uri("https://cdn.jsdelivr.net/gh/lizhengyi3003/FeiChuan-Toolbox-Kumiryo-Templates@test-mirror/");
+        string cacheRoot = Path.Combine(testRoot, "kumiryo-catalog-cache");
+
+        var initialResponses = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [new Uri(firstMirror, "catalog.json").AbsoluteUri] = current.Catalog,
+            [new Uri(firstMirror, "catalog.json.sig").AbsoluteUri] = [0],
+            [new Uri(secondMirror, "catalog.json").AbsoluteUri] = current.Catalog,
+            [new Uri(secondMirror, "catalog.json.sig").AbsoluteUri] = current.Signature,
+            [new Uri(secondMirror, "templates/kumiryo/0.2.6.json").AbsoluteUri] = templateBytes
+        };
+        var initialHandler = new TemplateCatalogHandler(initialResponses);
+        using (var client = new HttpClient(initialHandler))
+        {
+            var catalog = new KumiryoTemplateCatalog(client, cacheRoot, [firstMirror, secondMirror], publicKey);
+            var result = await catalog.ResolveAsync("0.2.6");
+            check(result.Sequence == 2 && result.Source == "cdn.jsdelivr.net" && !result.FromCache &&
+                KumiryoConfigPlan.TemplateHash(result.Template) == KumiryoConfigPlan.TemplateHash(template) &&
+                initialHandler.RequestedUris.Contains(new Uri(firstMirror, "catalog.json.sig").AbsoluteUri),
+                "模板目录在首个镜像签名错误时切换到备用镜像并使用注入的验证公钥");
+        }
+
+        var redirectResponses = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [new Uri(secondMirror, "catalog.json").AbsoluteUri] = current.Catalog,
+            [new Uri(secondMirror, "catalog.json.sig").AbsoluteUri] = current.Signature
+        };
+        var redirectHandler = new TemplateCatalogHandler(
+            redirectResponses,
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [new Uri(firstMirror, "catalog.json").AbsoluteUri] = "https://untrusted.example/catalog.json"
+            });
+        using (var client = new HttpClient(redirectHandler))
+        {
+            var catalog = new KumiryoTemplateCatalog(client, cacheRoot, [firstMirror, secondMirror], publicKey);
+            var result = await catalog.ResolveAsync("0.2.6");
+            check(result.Sequence == 2 && result.FromCache &&
+                !redirectHandler.RequestedUris.Any(uri => uri.Contains("untrusted.example", StringComparison.Ordinal)),
+                "模板目录拒绝非允许主机的重定向且不会向目标地址发送请求");
+        }
+
+        var offlineHandler = new TemplateCatalogHandler(new Dictionary<string, byte[]>(StringComparer.Ordinal));
+        using (var client = new HttpClient(offlineHandler))
+        {
+            var catalog = new KumiryoTemplateCatalog(client, cacheRoot, [firstMirror, secondMirror], publicKey);
+            var result = await catalog.ResolveAsync("0.2.6", offline: true);
+            check(result.Sequence == 2 && result.FromCache && result.Source == "verified-cache" && offlineHandler.RequestedUris.Count == 0,
+                "模板目录无网络时从本机已签名缓存读取且不发起网络请求");
+        }
+
+        var replayResponses = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [new Uri(firstMirror, "catalog.json").AbsoluteUri] = stale.Catalog,
+            [new Uri(firstMirror, "catalog.json.sig").AbsoluteUri] = stale.Signature,
+            [new Uri(secondMirror, "catalog.json").AbsoluteUri] = current.Catalog,
+            [new Uri(secondMirror, "catalog.json.sig").AbsoluteUri] = current.Signature
+        };
+        var replayHandler = new TemplateCatalogHandler(replayResponses);
+        using (var client = new HttpClient(replayHandler))
+        {
+            var catalog = new KumiryoTemplateCatalog(client, cacheRoot, [firstMirror, secondMirror], publicKey);
+            var result = await catalog.ResolveAsync("0.2.6");
+            check(result.Sequence == 2 && result.FromCache && replayHandler.RequestedUris.Contains(new Uri(firstMirror, "catalog.json").AbsoluteUri),
+                "模板目录拒绝较旧的有效签名版本并保留本机较新目录");
+        }
+
+        string cachedTemplate = Path.Combine(cacheRoot, current.Hash, "templates", "0.2.6.json");
+        File.WriteAllText(cachedTemplate, "{}");
+        bool corruptedCacheRejected = false;
+        try
+        {
+            using var client = new HttpClient(new TemplateCatalogHandler(new Dictionary<string, byte[]>(StringComparer.Ordinal)));
+            var catalog = new KumiryoTemplateCatalog(client, cacheRoot, [firstMirror, secondMirror], publicKey);
+            await catalog.ResolveAsync("0.2.6", offline: true);
+        }
+        catch (IOException)
+        {
+            corruptedCacheRejected = true;
+        }
+        check(corruptedCacheRejected, "模板缓存内容被改动后离线读取拒绝使用损坏文件");
+
+        (byte[] Catalog, byte[] Signature, string Hash) SignCatalog(ECDsa key, long sequence, string assetHash)
+        {
+            var manifest = new JsonObject
+            {
+                ["catalogSchema"] = 1,
+                ["channel"] = "stable",
+                ["sequence"] = sequence,
+                ["publishedAtUtc"] = DateTimeOffset.UtcNow.ToString("O"),
+                ["sourceCommit"] = new string('a', 40),
+                ["minimumToolboxVersion"] = Contract.ProductVersion,
+                ["templates"] = new JsonArray(new JsonObject
+                {
+                    ["clientVersion"] = "0.2.6",
+                    ["templateSchema"] = 1,
+                    ["sha256"] = assetHash,
+                    ["file"] = "templates/kumiryo/0.2.6.json"
+                })
+            };
+            byte[] catalogBytes = Encoding.UTF8.GetBytes(manifest.ToJsonString(Contract.Json));
+            byte[] signature = key.SignData(catalogBytes, HashAlgorithmName.SHA256);
+            return (catalogBytes, Encoding.UTF8.GetBytes(Convert.ToBase64String(signature)),
+                Convert.ToHexString(SHA256.HashData(catalogBytes)).ToLowerInvariant());
+        }
     }
     private static void VerifyVersion026(Action<bool, string> check)
     {
@@ -177,5 +316,40 @@ internal static class KumiryoConfigTests
             return Task.CompletedTask;
         }
         public List<KumiryoCheck> Runtime(KumiryoTarget t, KumiryoTemplate template) => [new("隔离模拟运行", "通过", "不操作真实进程、服务或网络。")];
+    }
+    private sealed class TemplateCatalogHandler(
+        IReadOnlyDictionary<string, byte[]> responses,
+        IReadOnlyDictionary<string, string>? redirects = null) : HttpMessageHandler
+    {
+        public List<string> RequestedUris { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string uri = request.RequestUri!.AbsoluteUri;
+            RequestedUris.Add(uri);
+            if (redirects is not null && redirects.TryGetValue(uri, out string? destination))
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
+                {
+                    RequestMessage = request
+                };
+                redirect.Headers.Location = new Uri(destination);
+                return Task.FromResult(redirect);
+            }
+            if (!responses.TryGetValue(uri, out byte[]? content))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    RequestMessage = request
+                });
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(content),
+                RequestMessage = request
+            };
+            return Task.FromResult(response);
+        }
     }
 }

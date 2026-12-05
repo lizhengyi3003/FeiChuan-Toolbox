@@ -22,6 +22,13 @@ if(args.Length==2&&args[0]=="--verify-database"){_=new ToolboxStore(args[1],true
 int passed=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);passed++;Console.WriteLine("PASS "+message);}
 void Rejected(Action action,string message){try{action();}catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){Check(true,message);return;}throw new Exception("未拒绝："+message);}
+if(args is ["--kumiryo-template-catalog"])
+{
+ var catalogRoot=Path.Combine(Path.GetTempPath(),"TunHotspot-template-catalog-tests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(catalogRoot);
+ try{await KumiryoConfigTests.RunTemplateCatalogOnly(catalogRoot,Check);Console.WriteLine($"PASS {passed} template catalog checks");}
+ finally{if(Directory.Exists(catalogRoot))Directory.Delete(catalogRoot,true);}
+ return;
+}
 var root=Path.Combine(Path.GetTempPath(),"TunHotspot-tests-"+Guid.NewGuid().ToString("N"));
 try
 {

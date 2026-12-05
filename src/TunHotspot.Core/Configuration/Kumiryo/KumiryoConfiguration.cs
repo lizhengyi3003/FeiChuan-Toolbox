@@ -165,8 +165,14 @@ public static class KumiryoConfiguration
     }
     public static KumiryoTemplate CurrentTemplate(string? targetVersion = null)
     {
+        var template = SavedTemplate(targetVersion) ?? KumiryoConfigPlan.Embedded(targetVersion);
+        KumiryoConfigPlan.Validate(template); return template;
+    }
+    public static KumiryoTemplate? SavedTemplate(string? targetVersion = null)
+    {
         string path = Path.Combine(Root, "template.json");
-        var template = File.Exists(path) ? Contract.Decode<KumiryoTemplate>(KumiryoPrivateFiles.Read(path)) : KumiryoConfigPlan.Embedded(targetVersion);
+        if (!File.Exists(path)) return null;
+        var template = Contract.Decode<KumiryoTemplate>(KumiryoPrivateFiles.Read(path));
         template = KumiryoConfigPlan.ForTargetVersion(template, targetVersion);
         KumiryoConfigPlan.Validate(template); return template;
     }
@@ -174,6 +180,12 @@ public static class KumiryoConfiguration
     {
         KumiryoConfigPlan.Validate(template); KumiryoPrivateFiles.Directory(Root);
         KumiryoPrivateFiles.Atomic(Path.Combine(Root, "template.json"), Contract.Encode(template));
+    }
+    public static void ClearSavedTemplate()
+    {
+        string path = Path.Combine(Root, "template.json");
+        KumiryoPrivateFiles.NoLinks(path);
+        if (File.Exists(path)) File.Delete(path);
     }
     public static void CancelUnstarted(string id, bool cancelled = false, bool wrongAccount = false)
     {
