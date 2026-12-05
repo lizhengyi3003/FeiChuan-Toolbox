@@ -1,6 +1,6 @@
 # 飞船的小工具箱 · FeiChuan Toolbox
 
-当前版本 **1.6.5** · Windows 11 x64 · WinUI 3 / .NET 10
+当前版本 **1.6.6** · Windows 11 x64 · WinUI 3 / .NET 10
 
 [![CI](https://github.com/lizhengyi3003/FeiChuan-Toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/lizhengyi3003/FeiChuan-Toolbox/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lizhengyi3003/FeiChuan-Toolbox)](https://github.com/lizhengyi3003/FeiChuan-Toolbox/releases/latest)
@@ -29,7 +29,7 @@ A Windows 11 desktop toolbox for startup inspection and guarded controls, hotspo
 | 单项控制 | 支持范围内启用/禁用、服务启停和启动类型；操作预览、授权、备份、指纹复核和实际回读；不自动争抢其他软件改回的配置 |
 | 分析与来源 | 未分析项自动入队，分类和应用视图，Codex/DSH 来源分组；可选 Codex MCP 或文件交换，分析结果不能执行任意系统命令 |
 | 兼容热点 | 手动开关、设备数、真实状态、隔离工作进程、稳定观察和有限重试；效果受网卡、驱动、TUN 和上游网络影响 |
-| Kumiryo 配置 | 0.2.4、0.2.5 与 0.2.6 的九模块；配置预览、DPAPI 备份、独立事务、普通权限重开和冲突保护恢复。内置安装向导为 0.2.5 |
+| Kumiryo 配置 | 0.2.4、0.2.5 与 0.2.6 的九模块；[独立签名模板目录](https://github.com/lizhengyi3003/FeiChuan-Toolbox-Kumiryo-Templates)、备用 GitHub 镜像和本机校验缓存；配置预览、DPAPI 备份、独立事务、普通权限重开和冲突保护恢复。内置安装向导为 0.2.5 |
 | 全局设置 | Acrylic、Mica、MicaAlt、None，主题、系统字体、登录自启、托盘与系统通知；日志按类别、等级、时间和关键词筛选 |
 
 管理员权限不意味着可以绕过 Windows、受保护服务或安全软件。文件设置完整和全部运行效果已生效分别核验；客户端没有提供的内核读回能力会标明待核对。当前证据和限制见 [验收记录](docs/VALIDATION.md)。
@@ -51,6 +51,7 @@ A Windows 11 desktop toolbox for startup inspection and guarded controls, hotspo
 ```powershell
 git clone https://github.com/lizhengyi3003/FeiChuan-Toolbox.git
 cd FeiChuan-Toolbox
+./verify.ps1
 ./test.ps1
 ./build.ps1
 ./tools/security/Test-Workflows.ps1
@@ -65,10 +66,13 @@ tools/        构建、测试、安全与维护入口
 installer/    安装器及升级协调
 docs/         架构、指南、版本化 Wiki 和脱敏报告
 .github/      CI/CD、依赖更新、评审与问题模板
-artifacts/    本地构建、日志与备份，全部忽略，不上传源码仓库
+.build/       集中的本机编译输出和 SDK 临时文件，全部忽略
+artifacts/    本地发布包、历史归档、日志与备份，全部忽略，不上传源码仓库
 ```
 
 产品版本只在 `Directory.Build.props` 维护，依赖版本在 `Directory.Packages.props`，SDK 在 `global.json`。协议、数据库和夹具版本独立维护。完整打包统一输出 `artifacts/current`；正式公开包由受控 `vX.Y.Z` 标签工作流生成，不上传本机开发目录。
+
+`verify.ps1` 使用锁定依赖还原完整解决方案、编译所有工程并运行仓库及功能检查。日常产品编译使用 `build.ps1`。有意升级依赖时先修改中央包版本，再运行 `tools/maintenance/Update-DependencyLocks.ps1` 并复核锁文件差异。
 
 参与开发请读 [贡献规范](CONTRIBUTING.md)、[架构](docs/ARCHITECTURE.md)、[开发说明](docs/DEVELOPMENT.md) 和 [文档导航](docs/README.md)。[Wiki](https://github.com/lizhengyi3003/FeiChuan-Toolbox/wiki) 的版本化源文件位于 [docs/wiki](docs/wiki/Home.md)。
 

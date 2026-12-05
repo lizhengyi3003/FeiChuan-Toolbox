@@ -10,6 +10,8 @@ TunHotspot/
 ├─ NuGet.Config                   # 默认还原使用公共 NuGet 源
 ├─ build.ps1                      # 普通构建 / 自包含发布
 ├─ test.ps1                       # 工程引用检查 + 现有功能检查
+├─ verify.ps1                     # 锁定还原、全解决方案构建与检查
+├─ .build/                        # 集中的本机编译缓存，Git 忽略
 ├─ src/
 │  ├─ TunHotspot.Core/
 │  │  ├─ Contracts/               # 序列化约定、版本与有限 IPC
@@ -67,6 +69,7 @@ TunHotspot/
 │  ├─ guides/                    # 使用手册与功能范围
 │  ├─ reports/                   # 有日期的修复和工程报告
 │  └─ images/                    # 文档图片
+├─ .build/                        # Git 忽略：所有工程的集中编译输出
 ├─ artifacts/                    # Git 忽略：current / archive / reports / backups / temp
 └─ .tools/                       # Git 忽略：本机 SDK/编译器/依赖缓存
 ```
@@ -83,6 +86,8 @@ TunHotspot/
 ## 产物和本机数据
 
 本机交付入口是 `artifacts/current`。其中 `app`、`packages` 和 `release.json` 属于同一轮构建，包版本与来源以 `release.json` 为准。`sourceDirty=true` 表示从有未提交修改的工作区构建。开发预览和打包中间文件放在 `artifacts/temp`。
+
+源码目录只保留项目文件、源码和手工维护资源。MSBuild 与 NuGet 中间文件统一进入 `.build/bin`、`.build/obj`，清理这些缓存不会影响已提交的 `packages.lock.json`。
 
 `archive/releases/<版本>` 按版本保留历史包、下载的正式发布副本及原校验。`archive/builds` 保存历史开发构建。`reports` 保存测试、诊断及整理记录，`backups` 保存数据库、设置和源码原件。清理前按目录确认产物是否可重建，并检查正在运行的程序、重解析点及已归档的测试证据。
 

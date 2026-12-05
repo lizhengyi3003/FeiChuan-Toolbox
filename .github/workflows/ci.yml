@@ -51,18 +51,14 @@ jobs:
           global-json-file: global.json
           cache: true
           cache-dependency-path: '**/packages.lock.json'
-      - name: Locked restore
-        run: dotnet restore TunHotspot.slnx -p:Platform=x64 --locked-mode
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: csharp
           build-mode: manual
           queries: security-extended
-      - name: Build all projects
-        run: dotnet build TunHotspot.slnx -c Release -p:Platform=x64 -p:UseSharedCompilation=false --no-restore
-      - name: Product checks
-        run: ./test.ps1 -NoRestore
+      - name: Locked restore, full solution build and product checks
+        run: ./verify.ps1
       - name: Analyze CodeQL
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:

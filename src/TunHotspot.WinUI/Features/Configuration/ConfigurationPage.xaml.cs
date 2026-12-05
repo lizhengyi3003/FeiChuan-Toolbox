@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
@@ -19,6 +21,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private KumiryoTemplate _template;
     private KumiryoTarget? _target;
     private KumiryoPreview? _preview;
+    private string _templateOrigin = "随包内置备用模板";
     private string? _job;
     private Process? _worker;
     private DateTimeOffset _launchTime;
@@ -45,10 +48,12 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         Add(buttons, "从本机更新模板", "Configuration.Capture", CaptureTemplate);
         Add(buttons, "导入模板", "Configuration.Import", ImportTemplate);
         Add(buttons, "导出模板", "Configuration.Export", ExportTemplate);
+        Add(buttons, "检查并使用线上模板", "Configuration.OnlineTemplate", UseOfficialTemplate);
         Add(buttons, "使用内置模板", "Configuration.Reset", async () =>
         {
             _template = KumiryoConfigPlan.Embedded(_target?.Version);
-            if (!_qa) KumiryoConfiguration.SaveTemplate(_template);
+            _templateOrigin = "随包内置备用模板";
+            if (!_qa) KumiryoConfiguration.ClearSavedTemplate();
             await Check();
         });
         ActionHost.Content = buttons;
@@ -87,13 +92,62 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task DetectClientAndTemplate()
     {
         _target = await Task.Run(KumiryoConfiguration.Discover);
-        var builtIn = KumiryoConfigPlan.Embedded(_target.Version);
-        _template = builtIn;
-        var preferred = await Task.Run(() => KumiryoConfiguration.CurrentTemplate(_target.Version));
-        if (preferred.SourceVersion == "0.2.4" && builtIn.SourceVersion != preferred.SourceVersion &&
-            KumiryoConfigPlan.TemplateHash(preferred) == KumiryoConfigPlan.TemplateHash(KumiryoConfigPlan.Embedded("0.2.4")))
+        var savedTemplate = await Task.Run(() => KumiryoConfiguration.SavedTemplate(_target.Version));
+        if (savedTemplate is not null)
+        {
+            _template = savedTemplate;
+            _templateOrigin = "本机保存的模板";
             return;
-        _template = preferred;
+        }
+
+        _template = KumiryoConfigPlan.Embedded(_target.Version);
+        _templateOrigin = "随包内置备用模板";
+        try
+        {
+            var result = await KumiryoTemplateCatalog.CreateDefault().ResolveAsync(_target.Version);
+            _template = result.Template;
+            _templateOrigin = result.FromCache
+                ? $"已验证的线上模板缓存 · 目录序号 {result.Sequence}"
+                : $"已验证的线上模板 · {result.Source} · 目录序号 {result.Sequence}";
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException or CryptographicException or JsonException or UnauthorizedAccessException)
+        {
+            _templateOrigin = "线上模板不可用，当前使用随包内置备用模板";
+        }
+    }
+    private async Task UseOfficialTemplate()
+    {
+        if (_qa) return;
+        _target ??= await Task.Run(KumiryoConfiguration.Discover);
+        var result = await KumiryoTemplateCatalog.CreateDefault().ResolveAsync(_target.Version);
+        var details = new StackPanel { Spacing = 8 };
+        details.Children.Add(new TextBlock
+        {
+            Text = $"Kumiryo {_target.Version} · 目录序号 {result.Sequence} · {(result.FromCache ? "本机已验证缓存" : result.Source)}",
+            TextWrapping = TextWrapping.Wrap
+        });
+        details.Children.Add(new TextBlock
+        {
+            Text = "签名、模板摘要和设置结构均已通过核验。该选择用于本次会话；下次启动会重新检查更新。实际写入仍须检查预览并再次确认。",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "使用线上官方模板",
+            Content = details,
+            PrimaryButtonText = "使用并查看预览",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || _disposed) return;
+
+        _template = result.Template;
+        _templateOrigin = result.FromCache
+            ? $"已验证的线上模板缓存 · 目录序号 {result.Sequence}"
+            : $"已验证的线上模板 · {result.Source} · 目录序号 {result.Sequence}";
+        await Check();
+        Tell("线上模板已选用", "本次会话使用该模板。下次启动会检查最新官方目录；设置变更仍需在预览页确认后执行。", InfoBarSeverity.Success);
     }
     private async Task OfferInstallation()
     {
@@ -137,7 +191,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     {
         if (_busy || _disposed) return;
         TemplateLabel.Text = $"{_template.Name} · {_template.SourceVersion}";
-        TemplateDetails.Text = $"9 个设置模块 · {(_template.Settings["globalAddedRules"] as JsonArray)?.Count ?? 0} 条自定义规则 · {_template.Captured.ToLocalTime():yyyy-MM-dd HH:mm}\n网络、TUN、DNS、应用、规则与外观一起迁移；目标账号、订阅、当前订阅选择和登录凭据保留。";
+        TemplateDetails.Text = $"9 个设置模块 · {(_template.Settings["globalAddedRules"] as JsonArray)?.Count ?? 0} 条自定义规则 · {_template.Captured.ToLocalTime():yyyy-MM-dd HH:mm}\n{_templateOrigin}\n网络、TUN、DNS、应用、规则与外观一起迁移；目标账号、订阅、当前订阅选择和登录凭据保留。";
         TemplateJson.Text = _template.Settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         if (_qa)
         {
@@ -320,7 +374,8 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task CaptureTemplate()
     {
         if (_qa || _target is null) return;
-        _template = await Task.Run(() => KumiryoConfiguration.Capture(_target)); KumiryoConfiguration.SaveTemplate(_template); await Check();
+        _template = await Task.Run(() => KumiryoConfiguration.Capture(_target)); KumiryoConfiguration.SaveTemplate(_template);
+        _templateOrigin = "从本机客户端捕获并保存"; await Check();
         Tell("本机模板已更新", "九个设置模块已保存，未导出账号、订阅或登录凭据。", InfoBarSeverity.Success);
     }
     private async Task ImportTemplate()
@@ -329,7 +384,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         var file = await picker.PickSingleFileAsync(); if (file is null) return;
         if (new FileInfo(file.Path).Length > 1024 * 1024) throw new InvalidDataException("模板过大。");
         var template = Contract.Decode<KumiryoTemplate>(await File.ReadAllTextAsync(file.Path)); KumiryoConfigPlan.Validate(template);
-        KumiryoConfiguration.SaveTemplate(template); _template = template; await Check();
+        KumiryoConfiguration.SaveTemplate(template); _template = template; _templateOrigin = "从文件导入并保存"; await Check();
     }
     private async Task ExportTemplate()
     {
