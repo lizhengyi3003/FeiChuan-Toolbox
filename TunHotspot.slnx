@@ -9,6 +9,7 @@
     <File Path="Directory.Packages.props" />
     <File Path="build.ps1" />
     <File Path="test.ps1" />
+    <File Path="verify.ps1" />
     <File Path="NuGet.Config" />
   </Folder>
   <Folder Name="/src/">

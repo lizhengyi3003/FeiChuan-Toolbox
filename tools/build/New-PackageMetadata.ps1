@@ -5,12 +5,13 @@ $release = Get-Content -LiteralPath (Join-Path $ReleaseDirectory 'release.json')
 if ($release.sourceDirty) { throw 'Public package metadata requires committed source.' }
 $version = $release.version
 . (Join-Path $root 'tools\common\Artifacts.ps1')
+. (Join-Path $root 'tools\common\DotNet.ps1')
 $names = Get-DistributionNames -RepositoryRoot $root -Version $version
 $packages = Join-Path $ReleaseDirectory 'packages'
 $sourceCommit = [string]$release.sourceCommit
 $libraries = @{}; $edges = @{}
 foreach ($project in @('TunHotspot.WinUI', 'TunHotspot.Engine')) {
-    $assets = Get-Content -LiteralPath (Join-Path $root ('src\' + $project + '\obj\project.assets.json')) -Raw | ConvertFrom-Json
+    $assets = Get-Content -LiteralPath (Get-ProjectAssetsFile -RepositoryRoot $root -ProjectName $project) -Raw | ConvertFrom-Json
     foreach ($library in $assets.libraries.PSObject.Properties | Where-Object { $_.Value.type -eq 'package' }) { $libraries[$library.Name] = $library.Value }
     foreach ($target in $assets.targets.PSObject.Properties.Value) {
         foreach ($library in $target.PSObject.Properties) {

@@ -53,9 +53,26 @@ foreach ($project in $projects) {
     if ($project.DirectoryName -match '\\src\\TunHotspot.Core$' -and $projectXml.SelectNodes('//ProjectReference').Count) {
         $issues.Add('Core 不应反向引用 UI、Engine 或测试项目。')
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $project.DirectoryName 'packages.lock.json'))) {
+        $issues.Add("工程缺少 NuGet 锁文件：$($project.Name)")
+    }
 }
 
-$scripts = @((Join-Path $root 'build.ps1'), (Join-Path $root 'test.ps1')) +
+if ($product.Project.PropertyGroup.UseArtifactsOutput -ne 'true' -or
+    $product.Project.PropertyGroup.ArtifactsPath -ne '$(MSBuildThisFileDirectory).build') {
+    $issues.Add('编译输出必须集中到仓库根目录下的 .build。')
+}
+$sourceNotices = Join-Path $root 'src\TunHotspot.WinUI\Notices'
+if (Test-Path -LiteralPath $sourceNotices) {
+    $noticeFiles = @(Get-ChildItem -LiteralPath $sourceNotices -File -Recurse -Force)
+    if ($noticeFiles.Count) { $issues.Add('第三方 Notices 应由当前依赖还原结果生成，不能保留版本化源码副本。') }
+}
+$winUiVersion = [string]($packages.Project.ItemGroup.PackageVersion | Where-Object Include -eq 'Microsoft.WindowsAppSDK.WinUI' | Select-Object -First 1 -ExpandProperty Version)
+if ($winUiVersion -and (Get-Content -LiteralPath (Join-Path $root 'docs\THIRD-PARTY-NOTICES.md') -Raw) -notmatch [regex]::Escape($winUiVersion)) {
+    $issues.Add("第三方依赖说明缺少当前 WinUI 包版本：$winUiVersion")
+}
+
+$scripts = @((Join-Path $root 'build.ps1'), (Join-Path $root 'test.ps1'), (Join-Path $root 'verify.ps1')) +
     @(Get-ChildItem -LiteralPath (Join-Path $root 'tools'), (Join-Path $root 'installer') -Recurse -Filter '*.ps1' -File | ForEach-Object { $_.FullName })
 foreach ($script in $scripts) {
     $tokens = $null

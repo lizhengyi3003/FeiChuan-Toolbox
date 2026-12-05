@@ -1,6 +1,8 @@
 <Project>
   <PropertyGroup>
     <Version>1.6.5</Version>
+    <UseArtifactsOutput>true</UseArtifactsOutput>
+    <ArtifactsPath>$(MSBuildThisFileDirectory).build</ArtifactsPath>
     <DistributionPrefix>FeiChuan-Toolbox</DistributionPrefix>
     <Product>飞船的小工具箱</Product>
     <Company>飞船的小工具箱</Company>

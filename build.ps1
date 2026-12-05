@@ -17,7 +17,7 @@ Invoke-WithProjectDotNet -RepositoryRoot $repositoryRoot -Action {
         (Join-Path $repositoryRoot 'src\TunHotspot.Engine\TunHotspot.Engine.csproj')
     )
     foreach ($project in $projects) {
-        $restoreArgs = @('restore', $project, '-p:Platform=x64')
+        $restoreArgs = @('restore', $project, '-p:Platform=x64', '--locked-mode')
         if ($Offline) { $restoreArgs += @('--source', (Join-Path $repositoryRoot '.tools\winui-build-tools\feed')) }
         & $dotnet @restoreArgs
         if ($LASTEXITCODE) { throw "依赖还原失败：$project" }

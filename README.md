@@ -51,6 +51,7 @@ A Windows 11 desktop toolbox for startup inspection and guarded controls, hotspo
 ```powershell
 git clone https://github.com/lizhengyi3003/FeiChuan-Toolbox.git
 cd FeiChuan-Toolbox
+./verify.ps1
 ./test.ps1
 ./build.ps1
 ./tools/security/Test-Workflows.ps1
@@ -65,10 +66,13 @@ tools/        构建、测试、安全与维护入口
 installer/    安装器及升级协调
 docs/         架构、指南、版本化 Wiki 和脱敏报告
 .github/      CI/CD、依赖更新、评审与问题模板
-artifacts/    本地构建、日志与备份，全部忽略，不上传源码仓库
+.build/       集中的本机编译输出和 SDK 临时文件，全部忽略
+artifacts/    本地发布包、历史归档、日志与备份，全部忽略，不上传源码仓库
 ```
 
 产品版本只在 `Directory.Build.props` 维护，依赖版本在 `Directory.Packages.props`，SDK 在 `global.json`。协议、数据库和夹具版本独立维护。完整打包统一输出 `artifacts/current`；正式公开包由受控 `vX.Y.Z` 标签工作流生成，不上传本机开发目录。
+
+`verify.ps1` 使用锁定依赖还原完整解决方案、编译所有工程并运行仓库及功能检查。日常产品编译使用 `build.ps1`。有意升级依赖时先修改中央包版本，再运行 `tools/maintenance/Update-DependencyLocks.ps1` 并复核锁文件差异。
 
 参与开发请读 [贡献规范](CONTRIBUTING.md)、[架构](docs/ARCHITECTURE.md)、[开发说明](docs/DEVELOPMENT.md) 和 [文档导航](docs/README.md)。[Wiki](https://github.com/lizhengyi3003/FeiChuan-Toolbox/wiki) 的版本化源文件位于 [docs/wiki](docs/wiki/Home.md)。
 

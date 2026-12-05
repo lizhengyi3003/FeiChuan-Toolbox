@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$PublishDirectory,[string]$VCRuntimeDirectory)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+. (Join-Path $root 'tools\common\DotNet.ps1')
 $publish=[IO.Path]::GetFullPath($PublishDirectory)
 if(-not(Test-Path -LiteralPath (Join-Path $publish 'TunHotspot.exe'))){throw '未找到已发布的工具箱。'}
 $vendor = Join-Path $root 'installer\vendor\Kumiryo'
@@ -35,13 +36,15 @@ foreach($dll in Get-ChildItem -LiteralPath $VCRuntimeDirectory -Filter '*.dll' -
     Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $publish ('Engine\'+$dll.Name)) -Force
 }
 $notices=Join-Path $publish 'Notices'
+if(Test-Path -LiteralPath $notices){Remove-Item -LiteralPath $notices -Recurse -Force}
 Copy-Item -LiteralPath (Join-Path $root 'docs\guides\使用说明.txt') -Destination (Join-Path $publish '使用说明.txt') -Force
 Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $publish 'CHANGELOG.md') -Force
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $publish 'LICENSE.txt') -Force
 New-Item -ItemType Directory -Path $notices -Force | Out-Null
 $libraries=@{}
-foreach($assetFile in @('src\TunHotspot.WinUI\obj\project.assets.json','src\TunHotspot.Engine\obj\project.assets.json')){
-    $assets=Get-Content -LiteralPath (Join-Path $root $assetFile) -Raw -Encoding utf8 | ConvertFrom-Json
+foreach($project in @('TunHotspot.WinUI','TunHotspot.Engine')){
+    $assetFile=Get-ProjectAssetsFile -RepositoryRoot $root -ProjectName $project
+    $assets=Get-Content -LiteralPath $assetFile -Raw -Encoding utf8 | ConvertFrom-Json
     foreach($property in $assets.libraries.PSObject.Properties){
         if($property.Value.type -ne 'package'){continue}
         $name=$property.Name

@@ -2,6 +2,7 @@ param([string]$ReleaseDirectory)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $root 'tools\common\Artifacts.ps1')
+. (Join-Path $root 'tools\common\DotNet.ps1')
 if (-not $ReleaseDirectory) { $ReleaseDirectory = (Get-ArtifactLayout $root).Current }
 $ReleaseDirectory = [IO.Path]::GetFullPath($ReleaseDirectory)
 $app = Join-Path $ReleaseDirectory 'app'
@@ -22,6 +23,28 @@ foreach ($binary in @('TunHotspot.exe', 'TunHotspot.Core.dll', 'Engine\TunHotspo
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($file).ProductVersion.Split('+')[0] -ne $version) { throw "程序集版本不一致：$binary" }
 }
 if ((Get-Content -LiteralPath (Resolve-ReleaseFile 'app\使用说明.txt') -TotalCount 1) -notmatch [regex]::Escape($version)) { throw '包内使用说明版本未对齐。' }
+$noticeManifest = Resolve-ReleaseFile 'app\Notices\dependencies.json'
+$noticePackages = @(Get-Content -LiteralPath $noticeManifest -Raw | ConvertFrom-Json | ForEach-Object { [string]$_.Package })
+$resolvedPackages = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($projectName in @('TunHotspot.WinUI', 'TunHotspot.Engine')) {
+    $assets = Get-Content -LiteralPath (Get-ProjectAssetsFile -RepositoryRoot $root -ProjectName $projectName) -Raw | ConvertFrom-Json
+    foreach ($library in $assets.libraries.PSObject.Properties | Where-Object { $_.Value.type -eq 'package' }) {
+        [void]$resolvedPackages.Add($library.Name)
+    }
+}
+$noticePackageSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($package in $noticePackages) {
+    if (-not $noticePackageSet.Add($package)) { throw "分发 Notices 中依赖重复：$package" }
+}
+if ($noticePackageSet.Count -ne $resolvedPackages.Count) { throw '分发 Notices 依赖清单与当前还原结果不一致。' }
+foreach ($package in $resolvedPackages) {
+    if (-not $noticePackageSet.Contains($package)) { throw "分发 Notices 缺少当前依赖：$package" }
+}
+$noticeRoot = Join-Path $app 'Notices'
+foreach ($directory in Get-ChildItem -LiteralPath $noticeRoot -Directory -Force) {
+    $matchingPackage = @($noticePackages | Where-Object { $_.Replace('/', '.') -ieq $directory.Name })
+    if (-not $matchingPackage.Count) { throw "分发 Notices 含过期或无来源目录：$($directory.Name)" }
+}
 $kumiryo = Get-Content -LiteralPath (Join-Path $root 'installer\vendor\Kumiryo\installer.json') -Raw | ConvertFrom-Json
 $kumiryoSetup = Resolve-ReleaseFile ('app\Installers\Kumiryo\' + $kumiryo.file)
 if ((Get-FileHash -LiteralPath $kumiryoSetup).Hash -ne $kumiryo.sha256 -or
