@@ -25,7 +25,7 @@ void Rejected(Action action,string message){try{action();}catch(Exception ex)whe
 if(args is ["--kumiryo-template-catalog"])
 {
  var catalogRoot=Path.Combine(Path.GetTempPath(),"TunHotspot-template-catalog-tests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(catalogRoot);
- try{await KumiryoConfigTests.RunTemplateCatalogOnly(catalogRoot,Check);Console.WriteLine($"PASS {passed} template catalog checks");}
+ try{await KumiryoConfigTests.RunTemplateCatalogOnly(catalogRoot,Check);await KumiryoTemplateStatusTests.Run(catalogRoot,Check);Console.WriteLine($"PASS {passed} template catalog checks");}
  finally{if(Directory.Exists(catalogRoot))Directory.Delete(catalogRoot,true);}
  return;
 }
@@ -173,6 +173,7 @@ try
  var deniedRoot=Path.Combine(root,"blocked-diagnostics");Directory.CreateDirectory(deniedRoot);File.WriteAllText(Path.Combine(deniedRoot,"diagnostics"),"not a directory");var fallbackIncident=new DiagnosticLog(deniedRoot).Record("日志兜底测试",new IOException("QA"));
  Check(fallbackIncident.LogPath.Length>0&&fallbackIncident.StorageWarning.Length>0,"主诊断目录不可写时使用独立的备用日志目录");
  await KumiryoConfigTests.Run(root,Check);
+ await KumiryoTemplateStatusTests.Run(root,Check);
  StartupEntry Entry(bool? enabled=true)=>new(){Id=new string('a',64),Provider="run",Category="普通登录启动",Name="QA fixture",Enabled=enabled,Mode="登录",Command="test.exe --token \"private-value\"",Configuration=new(){{"enabled",enabled?.ToString()??"unknown"}}};
  ScanSnapshot Snapshot(StartupEntry? e,bool complete=true)=>new(){OwnerSid=Contract.Sid,Finished=DateTimeOffset.UtcNow,Entries=e is null?[]:[e],Coverage=[new(){Provider="run",Status=complete?"成功":"失败"}]};
  var entry=Entry();store.SaveSnapshot(Snapshot(entry));store.SaveWatch(ToolboxStore.Watch(entry));store.EvaluateWatches(Snapshot(entry));Check(store.Alerts.Count==0,"符合期望不告警");

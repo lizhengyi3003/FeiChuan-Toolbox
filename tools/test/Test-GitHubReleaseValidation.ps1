@@ -16,14 +16,14 @@ try{
     foreach($file in @($names.Installer,$names.Portable)){[IO.File]::WriteAllText((Join-Path $packages $file),'Non-executable release validation fixture.');$hash=(Get-FileHash -LiteralPath (Join-Path $packages $file)).Hash.ToLowerInvariant();($hash+'  '+$file)|Set-Content -LiteralPath (Join-Path $packages ($file+'.sha256')) -Encoding UTF8}
     $setupHash=(Get-FileHash -LiteralPath (Join-Path $packages $names.Installer)).Hash.ToLowerInvariant()
     $zipHash=(Get-FileHash -LiteralPath (Join-Path $packages $names.Portable)).Hash.ToLowerInvariant()
-    $metadata=@{version=$version;sourceCommit=$sourceCommit;sourceDirty=$false;installer=@{file='packages/'+$names.Installer;sha256=$setupHash};portable=@{file='packages/'+$names.Portable;sha256=$zipHash}}
+    $metadata=@{product=[string]$project.Project.PropertyGroup.Product;englishName=[string]$project.Project.PropertyGroup.ProductEnglishName;version=$version;sourceCommit=$sourceCommit;sourceDirty=$false;installer=@{file='packages/'+$names.Installer;sha256=$setupHash};portable=@{file='packages/'+$names.Portable;sha256=$zipHash}}
     Write-Json (Join-Path $folder 'release.json') $metadata;Write-Json (Join-Path $packages 'release.json') $metadata
-    Write-Json (Join-Path $packages 'sbom.cdx.json') @{bomFormat='CycloneDX';specVersion='1.6';metadata=@{component=@{'bom-ref'='app';version=$version}};components=@();dependencies=@()}
-    Write-Json (Join-Path $packages 'feichuan-toolbox.scoop.json') @{version=$version;architecture=@{'64bit'=@{url=$base+$names.Portable;hash=$zipHash}};shortcuts=(,@('TunHotspot.exe','Fixture'))}
+    Write-Json (Join-Path $packages 'sbom.cdx.json') @{bomFormat='CycloneDX';specVersion='1.6';metadata=@{component=@{'bom-ref'='app';name=[string]$project.Project.PropertyGroup.ProductEnglishName;version=$version}};components=@();dependencies=@()}
+    Write-Json (Join-Path $packages 'feichuan-toolbox.scoop.json') @{version=$version;architecture=@{'64bit'=@{url=$base+$names.Portable;hash=$zipHash}};shortcuts=(,@('TunHotspot.exe',[string]$project.Project.PropertyGroup.Product))}
     $definition=Get-Content -LiteralPath (Join-Path $root 'installer\TunHotspot.iss') -Raw
     $publisher=[regex]::Match($definition,'(?m)^AppPublisher=(.+)').Groups[1].Value.Trim()
     $id=[regex]::Match($definition,'(?m)^AppId=\{\{([A-F0-9-]{36})\}').Groups[1].Value
-    @("PackageVersion: $version","Publisher: $publisher","ProductCode: '{$id}_is1'",('    InstallerUrl: '+$base+$names.Installer),('    InstallerSha256: '+$setupHash.ToUpperInvariant()))|Set-Content -LiteralPath (Join-Path $packages 'lizhengyi3003.FeiChuanToolbox.yaml') -Encoding UTF8
+    @("PackageVersion: $version",('PackageName: '+[string]$project.Project.PropertyGroup.Product),"Publisher: $publisher","ProductCode: '{$id}_is1'",('    InstallerUrl: '+$base+$names.Installer),('    InstallerSha256: '+$setupHash.ToUpperInvariant()))|Set-Content -LiteralPath (Join-Path $packages 'lizhengyi3003.FeiChuanToolbox.yaml') -Encoding UTF8
     Get-ChildItem -LiteralPath $packages -File|Sort-Object Name|ForEach-Object{(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()+'  '+$_.Name}|Set-Content -LiteralPath (Join-Path $packages 'SHA256SUMS.txt') -Encoding UTF8
     $assets=@(Get-ChildItem -LiteralPath $packages -File|ForEach-Object{@{name=$_.Name;digest='sha256:'+(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant();browser_download_url='https://github.com/'+$repository+'/releases/download/untagged-fixture/'+$_.Name}})
     $draft=@{tag_name=$tag;target_commitish=$sourceCommit;draft=$true;immutable=$false;assets=$assets}
