@@ -35,14 +35,14 @@ public sealed partial class ToolboxWindow : Window
     {
         ScanTitle.Text=p.Stage;ScanDescription.Text=$"{p.Message} · 已发现 {p.Discovered:N0} 项";
         ScanProgressBar.IsIndeterminate=p.CompletedStages==0;ScanProgressBar.Value=p.TotalStages>0?100.0*p.CompletedStages/p.TotalStages:0;
-        _tray?.Update($"飞船的小工具箱 · {p.Stage} · {p.Discovered} 项");
+        _tray?.Update($"{ProductBrand.DisplayName} · {p.Stage} · {p.Discovered} 项");
     }
     private void ApplySnapshot(ScanSnapshot snapshot)
     {
         _snapshot=snapshot;AttachDecisions();ScanProgressBar.IsIndeterminate=false;ScanProgressBar.Value=100;
         ScanTitle.Text=snapshot.Cancelled?"扫描已取消":snapshot.Complete?"采集流程完成":"采集流程完成 · 存在覆盖缺口";
         ScanDescription.Text=$"{snapshot.Privilege} · {snapshot.Entries.Count:N0} 个入口 · {snapshot.Finished.ToLocalTime():HH:mm:ss} · 只读";
-        _tray?.Update($"飞船的小工具箱 · {snapshot.Entries.Count} 个入口 · 未读告警 {_store.Alerts.Count(x=>!x.IsRead)}");
+        _tray?.Update($"{ProductBrand.DisplayName} · {snapshot.Entries.Count} 个入口 · 未读告警 {_store.Alerts.Count(x=>!x.IsRead)}");
         if(_page is "entries" or "pending" or "codex-origin" or "dsh-origin")_refreshEntries?.Invoke();else if(_page is "overview" or "apps" or "groups")RenderPage();
         AppLog.Write("snapshot-received",new{snapshot.Id,count=snapshot.Entries.Count,snapshot.Privilege,complete=snapshot.Complete});
     }
@@ -99,7 +99,7 @@ public sealed partial class ToolboxWindow : Window
         _settings.Paused=!_settings.Paused;_monitor.Paused=_settings.Paused;
         if(_serviceConnected)await AdminClient.Service(new(){Kind="pause",Text=_settings.Paused?"true":"false"});
         SaveSettings();Tell(_settings.Paused?"监测已暂停":"监测已恢复","手动扫描仍可使用；没有停止其他服务或改变热点。");if(_page=="settings")RenderPage();
-        _tray?.Update($"飞船的小工具箱 · {(_settings.Paused?"监测已暂停":"监测运行中")} · 未读提醒 {_store.Alerts.Count(x=>!x.IsRead)}");
+        _tray?.Update($"{ProductBrand.DisplayName} · {(_settings.Paused?"监测已暂停":"监测运行中")} · 未读提醒 {_store.Alerts.Count(x=>!x.IsRead)}");
     }
     private Task _pollTask = Task.CompletedTask;
     private Task Poll()

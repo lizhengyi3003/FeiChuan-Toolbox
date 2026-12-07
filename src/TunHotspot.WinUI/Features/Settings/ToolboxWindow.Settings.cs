@@ -54,7 +54,7 @@ public sealed partial class ToolboxWindow : Window
         var notify=new ToggleSwitch{Header="Windows 系统通知",IsOn=_settings.Notifications};notify.Toggled+=(_,_)=>{_settings.Notifications=notify.IsOn;SaveSettings();};
         StartupRegistrationState? loginState=null;string loginError="";
         try{if(!_qa)loginState=StartupRegistration.Read();}catch(Exception ex){loginError=DiagnosticLog.Clean(ex.Message);}
-        var login=new ToggleSwitch{Header="登录 Windows 时启动飞船的小工具箱",IsOn=loginState?.Enabled??false,IsEnabled=loginError.Length==0};
+        var login=new ToggleSwitch{Header=$"登录 Windows 时启动{ProductBrand.DisplayName}",IsOn=loginState?.Enabled??false,IsEnabled=loginError.Length==0};
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(login,"Settings.AutoStart");
         bool resettingLogin=false;
         login.Toggled+=async(_,_)=>

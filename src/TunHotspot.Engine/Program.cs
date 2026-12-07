@@ -131,7 +131,7 @@ internal static class Program
                 }
                 return 0;
             }
-            Console.Error.WriteLine("飞船的小工具箱 · 只读采集引擎：由工具箱启动，或使用 --mcp / --diagnostic-scan。"); return 2;
+            Console.Error.WriteLine($"{ProductBrand.DisplayName} · 只读采集引擎：由工具箱启动，或使用 --mcp / --diagnostic-scan。"); return 2;
         }
         catch (Exception ex) { new DiagnosticLog(WindowsIdentity.GetCurrent().IsSystem?DataPaths.MachineRoot:DataPaths.DiagnosticRoot).Record("引擎："+(args.FirstOrDefault()??"启动"),ex);Console.Error.WriteLine(ex.Message); return 1; }
     }

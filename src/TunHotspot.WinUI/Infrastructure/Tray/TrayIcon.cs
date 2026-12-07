@@ -11,7 +11,7 @@ internal sealed class TrayIcon : IDisposable
     private readonly uint _exitForUpdate;
     private nint _icon;
     private bool _disposed, _menuOpen;
-    private string _tip = "飞船的小工具箱 · 启动与后台监测";
+    private string _tip = Core.ProductBrand.DisplayName + " · 启动与后台监测";
     internal event Action<string>? Command;
     internal event Action<int,int>? MenuRequested;
     internal event Action? SessionEnding;

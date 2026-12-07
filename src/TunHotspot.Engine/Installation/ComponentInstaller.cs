@@ -65,8 +65,8 @@ internal static class ComponentInstaller
             File.WriteAllText(PolicyPath, Contract.Encode(new ComponentPolicy(Contract.Version, owner, Contract.ProductVersion)));
             ProtectFile(PolicyPath,true);
             string binary = $"\"{executable}\" --service";
-            if (previous is null) { await Sc("create",DataPaths.ServiceName,"binPath=",binary,"start=","auto","DisplayName=","飞船的小工具箱 · 启动与后台只读监测");createdService=true; }
-            else await Sc("config",DataPaths.ServiceName,"binPath=",binary,"start=","auto","DisplayName=","飞船的小工具箱 · 启动与后台只读监测");
+            if (previous is null) { await Sc("create",DataPaths.ServiceName,"binPath=",binary,"start=","auto","DisplayName=",$"{ProductBrand.DisplayName} · 启动与后台只读监测");createdService=true; }
+            else await Sc("config",DataPaths.ServiceName,"binPath=",binary,"start=","auto","DisplayName=",$"{ProductBrand.DisplayName} · 启动与后台只读监测");
             await Sc("description",DataPaths.ServiceName,"只读采集启动配置与运行事件；不自动停用或恢复其他软件。");
             using var service = new ServiceController(DataPaths.ServiceName); service.Start(); await Task.Run(()=>service.WaitForStatus(ServiceControllerStatus.Running,TimeSpan.FromSeconds(20)));
         }

@@ -134,7 +134,7 @@ public sealed partial class ToolboxWindow : Window
         _lastControlTime = data.LastControlTime;
         _startupError = data.Error;
         _startupDiagnosticPath = data.DiagnosticPath;
-        InitializeComponent(); _hotspot = new();
+        InitializeComponent(); Title = ProductBrand.DisplayName; _hotspot = new();
         _hotspotHost=new ScrollViewer{Content=_hotspot,HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};_qa=qa;
         VersionLabel.Text=Contract.ProductVersion+" · 启动管理";
         if(qa){_settings.Theme="浅色";_settings.Backdrop="None";}
