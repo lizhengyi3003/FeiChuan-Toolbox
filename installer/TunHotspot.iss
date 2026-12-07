@@ -384,6 +384,16 @@ begin
   GuideTarget := ExpandConstant('{app}\使用说明.txt');
   RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\TUN 热点与启动工具箱.lnk'), AppTarget);
   RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\TUN 热点助手.lnk'), AppTarget);
+  RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\飞船的小工具箱.lnk'), AppTarget);
+  RemoveOwnedLegacyShortcut(ExpandConstant('{commondesktop}\飞船的小工具箱.lnk'), AppTarget);
+  OldGroup := ExpandConstant('{userprograms}\飞船的小工具箱');
+  RemoveOwnedLegacyShortcut(OldGroup + '\飞船的小工具箱.lnk', AppTarget);
+  RemoveOwnedLegacyShortcut(OldGroup + '\使用说明.lnk', GuideTarget);
+  RemoveDir(OldGroup); // Preserve other links/files in a legacy-named group.
+  OldGroup := ExpandConstant('{commonprograms}\飞船的小工具箱');
+  RemoveOwnedLegacyShortcut(OldGroup + '\飞船的小工具箱.lnk', AppTarget);
+  RemoveOwnedLegacyShortcut(OldGroup + '\使用说明.lnk', GuideTarget);
+  RemoveDir(OldGroup);
   OldGroup := ExpandConstant('{userprograms}\TUN 热点与启动工具箱');
   RemoveOwnedLegacyShortcut(OldGroup + '\TUN 热点与启动工具箱.lnk', AppTarget);
   RemoveOwnedLegacyShortcut(OldGroup + '\使用说明.lnk', GuideTarget);
