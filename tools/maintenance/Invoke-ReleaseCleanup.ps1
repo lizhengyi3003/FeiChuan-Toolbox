@@ -159,6 +159,10 @@ No-Reparse $receipt
 $plan = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
 if ($plan.Schema -ne 1 -or $plan.Repository -cne $root) { throw 'Manifest repository/schema differs.' }
 $keptPaths += @($plan.Preserved | ForEach-Object { Absolute $_.Path })
+foreach ($keep in $plan.Preserved) {
+    No-Reparse $keep.Path
+    if ($keep.Sha256 -and (Fingerprint $keep.Path) -cne $keep.Sha256) { throw 'Protected evidence changed since review; cleanup not started.' }
+}
 $results = [Collections.Generic.List[object]]::new(); $freed = 0L
 foreach ($entry in $plan.Candidates) {
     $path = Candidate $entry.Path

@@ -68,6 +68,29 @@ try {
         Assert (Test-Path -LiteralPath (Join-Path $outside 'keep.txt')) 'External target changed.'
         $cases++
     } finally { Remove-Item -LiteralPath $link -Force }
+    $probe = Join-Path $fixture 'active-probe.ps1'
+    $ready = Join-Path $fixture 'ready.txt'
+    @'
+param([string]$FixtureFile, [string]$ReadyFile)
+[IO.File]::WriteAllText($ReadyFile, 'ready')
+Start-Sleep -Seconds 45
+'@ | Set-Content -LiteralPath $probe -Encoding utf8
+    $process = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-File', ('"' + $probe + '"'), '-FixtureFile', ('"' + $file + '"'), '-ReadyFile', ('"' + $ready + '"')) -PassThru -WindowStyle Hidden
+    try {
+        for ($attempt = 0; $attempt -lt 50 -and -not (Test-Path -LiteralPath $ready); $attempt++) { Start-Sleep -Milliseconds 100 }
+        Assert (Test-Path -LiteralPath $ready) 'Synthetic active process did not start.'
+        $plan = Plan 'active'
+        Assert (-not (Get-Content -LiteralPath $plan -Raw | ConvertFrom-Json).Candidates[0].Eligible) 'Running process reference must block cleanup.'
+        Apply $plan 'active-receipt.json'
+        Assert (Test-Path -LiteralPath $file) 'Active output was deleted.'
+        $cases++
+    } finally { if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }; $process.Dispose() }
+    $evidence = Join-Path $outside 'keep.txt'
+    $plan = Join-Path $reports 'protected.json'
+    & $script -RepositoryRoot $checkout -CandidatePath $bin -PreservePath $evidence -ManifestPath $plan | Out-Null
+    [IO.File]::AppendAllText($evidence, '-changed')
+    Reject { Apply $plan 'protected-receipt.json' } '*Protected evidence changed*'
+    Assert (Test-Path -LiteralPath $file) 'Cleanup started despite changed protected evidence.'
     $plan = Plan 'valid'
     Apply $plan 'valid-receipt.json'
     $receipt = Get-Content -LiteralPath (Join-Path $reports 'valid-receipt.json') -Raw | ConvertFrom-Json
