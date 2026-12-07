@@ -49,6 +49,9 @@ public static class KumiryoTemplateStatus
         bool same = (selected.Origin is KumiryoTemplateOrigin.OfficialOnline or KumiryoTemplateOrigin.VerifiedCache) &&
             selected.Sequence == last.Sequence && selected.CatalogHash == last.CatalogHash &&
             selected.ClientVersion == last.ClientVersion;
+        if ((selected.Origin is KumiryoTemplateOrigin.OfficialOnline or KumiryoTemplateOrigin.VerifiedCache) &&
+            selected.ClientVersion == last.ClientVersion && selected.Sequence < last.Sequence)
+            return new($"有更新：目录 {last.Sequence}（当前 {selected.Sequence}）", history + " 在模板管理中选择新模板后查看预览。", false);
         return same
             ? new("已与本次在线检查的最新目录一致", history + " 此结论对应检查时刻。", true)
             : new("线上目录已检查，当前选用其他模板", history + " 当前选用模板保持独立。", false);

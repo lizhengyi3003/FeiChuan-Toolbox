@@ -92,6 +92,8 @@ internal static class KumiryoTemplateStatusTests
             second.LastSuccessfulOnlineCheck!.CheckedAtUtc >= first.LastSuccessfulOnlineCheck!.CheckedAtUtc,
             "在线重验目录后命中缓存仍是本次在线成功，缓存来源与检查结果分开");
         var lastSuccess = catalog.CheckStatus.LastSuccess;
+        check(JsonNode.Parse(File.ReadAllText(Path.Combine(root, "current.json")))!.AsObject().Count == 2,
+            "成功检查历史独立保存，不扩展旧版严格解码的缓存指针协议");
         handler.Fail = true;
         var fallback = await catalog.ResolveAsync("0.2.6");
         check(fallback.FromCache && catalog.CheckStatus.State == KumiryoOnlineCheckState.Failed &&
@@ -103,10 +105,7 @@ internal static class KumiryoTemplateStatusTests
         check(handler.Requests == requests && restarted.CheckStatus.State == KumiryoOnlineCheckState.Offline &&
             restarted.CheckStatus.LastSuccess?.CheckedAtUtc == lastSuccess?.CheckedAtUtc,
             "重新打开后离线只读真实成功记录，不用缓存写入时间冒充联网时间");
-        string pointerPath = Path.Combine(root, "current.json");
-        var pointer = JsonNode.Parse(File.ReadAllText(pointerPath))!.AsObject();
-        pointer.Remove("onlineCheckedAtUtc"); pointer.Remove("onlineSource"); pointer.Remove("onlineClientVersion");
-        File.WriteAllText(pointerPath, pointer.ToJsonString());
+        File.Delete(Path.Combine(root, "online-check.json"));
         var legacy = new KumiryoTemplateCatalog(client, root, mirrors, publicKey);
         await legacy.ResolveAsync("0.2.6", offline: true);
         check(legacy.CheckStatus.LastSuccess is null, "旧缓存缺少在线记录时不猜测成功时间");
