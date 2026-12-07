@@ -63,11 +63,8 @@ public sealed class KumiryoTemplateCatalog
             throw new InvalidDataException("Kumiryo 客户端版本格式无效。");
 
         CachePointer? currentPointer = TryReadCurrentPointer();
-        var previous = CheckStatus.LastSuccess;
-        if (previous is null && currentPointer?.OnlineCheckedAtUtc is DateTimeOffset checkedAt &&
-            currentPointer.OnlineClientVersion == targetVersion &&
-            TryReadCacheForHash(currentPointer.CatalogHash, targetVersion) is not null)
-            previous = new(currentPointer.Sequence, currentPointer.CatalogHash, targetVersion, checkedAt, currentPointer.OnlineSource);
+        var previous = CheckStatus.LastSuccess?.ClientVersion == targetVersion ? CheckStatus.LastSuccess : null;
+        previous ??= TryReadOnlineHistory(currentPointer, targetVersion);
         var attemptedAt = DateTimeOffset.UtcNow;
         CheckStatus = new(offline ? KumiryoOnlineCheckState.Offline : KumiryoOnlineCheckState.Checking, attemptedAt, previous);
         Exception? lastFailure = null;
@@ -325,9 +322,23 @@ public sealed class KumiryoTemplateCatalog
             if (pointer is not null && (pointer.Sequence > success.Sequence ||
                 pointer.Sequence == success.Sequence && pointer.CatalogHash != success.CatalogHash))
                 throw new InvalidDataException("在线检查期间模板缓存已改变，请重新检查。");
-            KumiryoPrivateFiles.Atomic(Path.Combine(_cacheRoot, "current.json"),
-                JsonSerializer.Serialize(new CachePointer(success.CatalogHash, success.Sequence, success.CheckedAtUtc, success.Source, success.ClientVersion), Contract.Json));
+            // Keep the existing pointer schema readable by older application versions.
+            KumiryoPrivateFiles.Atomic(Path.Combine(_cacheRoot, "online-check.json"), Contract.Encode(success));
         }
+    }
+
+    private KumiryoOnlineCatalog? TryReadOnlineHistory(CachePointer? pointer, string targetVersion)
+    {
+        if (pointer is null) return null;
+        try
+        {
+            var history = JsonSerializer.Deserialize<KumiryoOnlineCatalog>(
+                ReadBounded(Path.Combine(_cacheRoot, "online-check.json")), Contract.Json);
+            return history is not null && history.Sequence == pointer.Sequence && history.CatalogHash == pointer.CatalogHash &&
+                history.ClientVersion == targetVersion && TryReadCacheForHash(history.CatalogHash, targetVersion) is not null
+                    ? history : null;
+        }
+        catch (Exception error) when (IsCatalogFailure(error)) { return null; }
     }
 
     private KumiryoTemplateCatalogResult? TryLoadCurrentCache(string targetVersion)
@@ -424,6 +435,5 @@ public sealed class KumiryoTemplateCatalog
         public int TemplateSchema { get; set; }
     }
 
-    private sealed record CachePointer(string CatalogHash, long Sequence,
-        DateTimeOffset? OnlineCheckedAtUtc = null, string OnlineSource = "", string OnlineClientVersion = "");
+    private sealed record CachePointer(string CatalogHash, long Sequence);
 }
