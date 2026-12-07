@@ -18,9 +18,16 @@ $version = [string]$properties.Project.PropertyGroup.Version
 $bundle = Get-Content -LiteralPath (Resolve-ReleaseFile 'release.json') -Raw | ConvertFrom-Json
 $runtime = Get-Content -LiteralPath (Resolve-ReleaseFile 'app\release.json') -Raw | ConvertFrom-Json
 if ($bundle.version -ne $version -or $runtime.version -ne $version) { throw '源码、分发包或运行目录版本不一致。' }
+$displayName = [string]$properties.Project.PropertyGroup.Product
+$englishName = [string]$properties.Project.PropertyGroup.ProductEnglishName
+foreach ($metadata in @($bundle, $runtime)) {
+    if ($metadata.product -cne $displayName -or $metadata.englishName -cne $englishName) { throw '分发品牌元数据与统一品牌不一致。' }
+}
 foreach ($binary in @('TunHotspot.exe', 'TunHotspot.Core.dll', 'Engine\TunHotspot.Engine.exe', 'Engine\TunHotspot.Core.dll')) {
     $file = Resolve-ReleaseFile ('app\' + $binary)
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($file).ProductVersion.Split('+')[0] -ne $version) { throw "程序集版本不一致：$binary" }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+    if ($info.ProductName -cne $displayName -or $info.CompanyName -cne [string]$properties.Project.PropertyGroup.Company) { throw "程序集品牌未对齐：$binary" }
 }
 if ((Get-Content -LiteralPath (Resolve-ReleaseFile 'app\使用说明.txt') -TotalCount 1) -notmatch [regex]::Escape($version)) { throw '包内使用说明版本未对齐。' }
 $noticeManifest = Resolve-ReleaseFile 'app\Notices\dependencies.json'
@@ -73,6 +80,9 @@ foreach ($package in @($bundle.installer, $bundle.portable)) {
 }
 $setupVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-ReleaseFile $bundle.installer.file)).ProductVersion.Trim()
 if ($setupVersion -ne $version) { throw '安装器自身的产品版本未对齐。' }
+$names = Get-DistributionNames -RepositoryRoot $root -Version $version
+if ([IO.Path]::GetFileName($bundle.installer.file) -cne $names.Installer -or [IO.Path]::GetFileName($bundle.portable.file) -cne $names.Portable) { throw '公开包名称与统一发行前缀不一致。' }
+if ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-ReleaseFile $bundle.installer.file)).ProductName -cne $displayName) { throw '安装器显示品牌未对齐。' }
 Add-Type -AssemblyName System.IO.Compression
 $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-ReleaseFile $bundle.portable.file))
 try {

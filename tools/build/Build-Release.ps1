@@ -62,6 +62,8 @@ $setup = Join-Path $packages $setupName
 $zipHash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
 "$zipHash  $zipName" | Set-Content -LiteralPath ($zip + '.sha256') -Encoding utf8
 $bundle = [ordered]@{
+    product = [string]$properties.Project.PropertyGroup.Product
+    englishName = [string]$properties.Project.PropertyGroup.ProductEnglishName
     version = $version; sourceCommit = $runtime.sourceCommit; sourceDirty = $runtime.sourceDirty
     sourceMode = $(if ($runtime.sourceDirty) { 'working-tree' } else { 'committed' })
     builtAt = $runtime.builtAt; runtimeIdentifier = $runtime.runtimeIdentifier

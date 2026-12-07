@@ -27,6 +27,12 @@ if ($scoop.version -ne $release.version -or $scoop.architecture.'64bit'.hash -ne
 if ($scoop.shortcuts.Count -ne 1 -or $scoop.shortcuts[0] -isnot [array] -or $scoop.shortcuts[0].Count -ne 2 -or $scoop.shortcuts[0][0] -ne 'TunHotspot.exe') { throw 'Invalid Scoop shortcut declaration.' }
 $winget = Get-Content -LiteralPath (Join-Path $packages 'lizhengyi3003.FeiChuanToolbox.yaml') -Raw
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+[xml]$product = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
+$displayName = [string]$product.Project.PropertyGroup.Product
+$englishName = [string]$product.Project.PropertyGroup.ProductEnglishName
+if ($release.product -cne $displayName -or $release.englishName -cne $englishName -or
+    $bom.metadata.component.name -cne $englishName -or $scoop.shortcuts[0][1] -cne $displayName -or
+    -not $winget.Contains('PackageName: ' + $displayName)) { throw 'Public package brand differs from product metadata.' }
 $definition = Get-Content -LiteralPath (Join-Path $root 'installer\TunHotspot.iss') -Raw
 $publisher = [regex]::Match($definition, '(?m)^AppPublisher=(.+)').Groups[1].Value.Trim()
 $applicationId = [regex]::Match($definition, '(?m)^AppId=\{\{([A-F0-9-]{36})\}').Groups[1].Value

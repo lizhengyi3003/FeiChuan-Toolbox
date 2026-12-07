@@ -1,11 +1,12 @@
 <Project>
   <PropertyGroup>
-    <Version>1.6.6</Version>
+    <Version>1.6.7</Version>
     <UseArtifactsOutput>true</UseArtifactsOutput>
     <ArtifactsPath>$(MSBuildThisFileDirectory).build</ArtifactsPath>
-    <DistributionPrefix>FeiChuan-Toolbox</DistributionPrefix>
-    <Product>飞船的小工具箱</Product>
-    <Company>飞船的小工具箱</Company>
+    <DistributionPrefix>FeiChuan-Workbench</DistributionPrefix>
+    <Product>飞船工作台</Product>
+    <ProductEnglishName>FeiChuan Workbench</ProductEnglishName>
+    <Company>飞船工作台</Company>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

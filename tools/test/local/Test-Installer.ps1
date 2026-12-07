@@ -2,7 +2,8 @@ param([string]$SetupPath,[Parameter(Mandatory=$true)][string]$PublishDirectory)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 [xml]$properties=Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props')
-if(-not $SetupPath){$SetupPath=Join-Path $root ("artifacts\current\packages\飞船的小工具箱-"+[string]$properties.Project.PropertyGroup.Version+'-Setup-x64.exe')}
+. (Join-Path $root 'tools\common\Artifacts.ps1')
+if(-not $SetupPath){$names=Get-DistributionNames -RepositoryRoot $root -Version ([string]$properties.Project.PropertyGroup.Version);$SetupPath=Join-Path $root ('artifacts\current\packages\'+$names.Installer)}
 if(-not(Test-Path -LiteralPath $SetupPath)){throw '请先生成安装包。'}
 $published=[IO.Path]::GetFullPath($PublishDirectory)
 if(-not(Test-Path -LiteralPath (Join-Path $published 'files.sha256'))){throw '必须指定本次安装包对应的完整发布目录。'}
@@ -16,7 +17,7 @@ New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 $installExit=$null; $uninstallExit=$null; $fileCount=0; $mismatches=@()
 $stateFile=Join-Path $env:LOCALAPPDATA 'TunHotspot.WinUI\state.json'
 $stateBefore=if(Test-Path -LiteralPath $stateFile){(Get-FileHash -LiteralPath $stateFile).Hash}else{$null}
-$desktopLink=Join-Path ([Environment]::GetFolderPath('Desktop')) '飞船的小工具箱.lnk'
+$desktopLink=Join-Path ([Environment]::GetFolderPath('Desktop')) ([string]$properties.Project.PropertyGroup.Product+'.lnk')
 $shortcutBefore=if(Test-Path -LiteralPath $desktopLink){(Get-FileHash -LiteralPath $desktopLink).Hash}else{$null}
 try {
     $arguments=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=""','/LANG=chinesesimplified',('/DIR="'+$installDirectory+'"'),('/LOG="'+(Join-Path $testRoot 'install.log')+'"'))
