@@ -16,10 +16,9 @@
     <WindowsAppSDKDeploymentManagerInitialize>false</WindowsAppSDKDeploymentManagerInitialize>
     <SelfContained>true</SelfContained>
     <PublishTrimmed>false</PublishTrimmed>
-    <Product>飞船的小工具箱</Product>
-    <Description>飞船的小工具箱</Description>
-    <ApplicationTitle>飞船的小工具箱</ApplicationTitle>
-    <AssemblyTitle>飞船的小工具箱</AssemblyTitle>
+    <Description>$(Product)</Description>
+    <ApplicationTitle>$(Product)</ApplicationTitle>
+    <AssemblyTitle>$(Product)</AssemblyTitle>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\TunHotspot.Core\TunHotspot.Core.csproj" />

@@ -1,5 +1,9 @@
 # 发布与包管理
 
+1.6.7 起显示品牌为飞船工作台（FeiChuan Workbench），公开包前缀为 FeiChuan-Workbench。仓库、WinGet PackageIdentifier、Scoop 清单文件名、SBOM bom-ref、安装 AppId 和数据路径沿用技术身份。1.6.6 通过用户下载完整安装器升级；安装器不依据旧资产前缀在线选包。以实际旧版安装器在隔离 Sandbox 升级验证兼容，不能仅根据源码或包摘要宣称安装成功。
+
+发后清理按 [发布清理](guides/发布清理.md) 执行，先形成候选清单，再审核固定摘要并执行；不清理用户数据或整个 artifacts。
+
 ## 版本与依赖
 
 产品版本只修改 Directory.Build.props，并更新 CHANGELOG 和必要的当前文档。NuGet 版本集中放在 Directory.Packages.props，SDK 放在 global.json。协议、数据库、第三方客户端和夹具版本独立维护。

@@ -22,6 +22,15 @@ foreach ($node in $solution.SelectNodes('//*[@Path]')) {
 [xml]$packages = Get-Content -LiteralPath (Join-Path $root 'Directory.Packages.props') -Raw
 [xml]$product = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
 $version = [string]$product.Project.PropertyGroup.Version
+$brand = Get-Content -LiteralPath (Join-Path $root 'src\TunHotspot.Core\Contracts\ProductBrand.cs') -Raw
+foreach ($mapping in @(@('DisplayName', 'Product'), @('EnglishName', 'ProductEnglishName'))) {
+    $value = [string]$product.Project.PropertyGroup.($mapping[1])
+    if (-not $value -or $brand -notmatch ('const string ' + $mapping[0] + ' = "' + [regex]::Escape($value) + '";')) { $issues.Add('Core 显示品牌与统一构建属性不一致。') }
+}
+$installer = Get-Content -LiteralPath (Join-Path $root 'installer\TunHotspot.iss') -Raw
+if ($installer -notmatch '(?m)^AppName=飞船工作台\r?$' -or $installer -notmatch '(?m)^AppId=\{\{8EE42691-81B4-4A6F-A115-9961835E1D45\}\r?$') {
+    $issues.Add('安装器显示品牌或旧版安装兼容标识发生偏离。')
+}
 foreach ($relative in @('README.md', 'docs\guides\使用说明.txt', 'docs\guides\启动管理-能力与验证.md', 'docs\guides\Kumiryo一键配置.md', 'docs\TROUBLESHOOTING.md', 'docs\ARCHITECTURE.md', 'docs\VALIDATION.md')) {
     $text = (Get-Content -LiteralPath (Join-Path $root $relative) -TotalCount 4) -join "`n"
     if ($text -notmatch [regex]::Escape($version)) { $issues.Add("当前文档未对齐产品版本：$relative -> $version") }

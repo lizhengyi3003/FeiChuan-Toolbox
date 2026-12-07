@@ -7,6 +7,9 @@ $version = $release.version
 . (Join-Path $root 'tools\common\Artifacts.ps1')
 . (Join-Path $root 'tools\common\DotNet.ps1')
 $names = Get-DistributionNames -RepositoryRoot $root -Version $version
+[xml]$product = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
+$displayName = [string]$product.Project.PropertyGroup.Product
+$englishName = [string]$product.Project.PropertyGroup.ProductEnglishName
 $packages = Join-Path $ReleaseDirectory 'packages'
 $sourceCommit = [string]$release.sourceCommit
 $libraries = @{}; $edges = @{}
@@ -55,7 +58,7 @@ $components += @{
 $dependencies += @{ ref = $kumiryoRef; dependsOn = @() }
 $dependencies += @{ ref = 'FeiChuan-Toolbox'; dependsOn = @($components | ForEach-Object { $_['bom-ref'] }) }
 $sbom = [ordered]@{ bomFormat = 'CycloneDX'; specVersion = '1.6'; serialNumber = 'urn:uuid:' + [Guid]::NewGuid(); version = 1
-    metadata = @{ timestamp = [DateTimeOffset]::UtcNow.ToString('o'); component = @{ type = 'application'; 'bom-ref' = 'FeiChuan-Toolbox'; name = 'FeiChuan-Toolbox'; version = $version; licenses = @(@{ expression = 'GPL-3.0-only' }); properties = @(@{ name = 'feichuan:source-commit'; value = $sourceCommit }) } }
+    metadata = @{ timestamp = [DateTimeOffset]::UtcNow.ToString('o'); component = @{ type = 'application'; 'bom-ref' = 'FeiChuan-Toolbox'; name = $englishName; version = $version; licenses = @(@{ expression = 'GPL-3.0-only' }); properties = @(@{ name = 'feichuan:source-commit'; value = $sourceCommit }) } }
     components = $components; dependencies = $dependencies }
 $sbom | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath (Join-Path $packages 'sbom.cdx.json') -Encoding utf8
 $base = 'https://github.com/lizhengyi3003/FeiChuan-Toolbox/releases/download/v' + $version + '/'
@@ -66,8 +69,8 @@ $publisher = [regex]::Match($definition, '(?m)^AppPublisher=(.+)').Groups[1].Val
 $applicationId = [regex]::Match($definition, '(?m)^AppId=\{\{([A-F0-9-]{36})\}').Groups[1].Value
 if (-not $publisher -or -not $applicationId) { throw 'Cannot determine installer publisher and uninstall identity.' }
 $productCode = '{' + $applicationId + '}_is1'
-$scoop = [ordered]@{ version = $version; description = 'Windows 11 WinUI 3 toolbox for startup management, hotspot and Kumiryo configuration'; homepage = 'https://github.com/lizhengyi3003/FeiChuan-Toolbox'; license = 'GPL-3.0-only'
-    architecture = @{ '64bit' = @{ url = $zipUrl; hash = $release.portable.sha256 } }; shortcuts = (, @('TunHotspot.exe', '飞船的小工具箱')); checkver = @{ github = 'https://github.com/lizhengyi3003/FeiChuan-Toolbox' }
+$scoop = [ordered]@{ version = $version; description = 'FeiChuan Workbench for Windows 11: startup management, hotspot and Kumiryo configuration'; homepage = 'https://github.com/lizhengyi3003/FeiChuan-Toolbox'; license = 'GPL-3.0-only'
+    architecture = @{ '64bit' = @{ url = $zipUrl; hash = $release.portable.sha256 } }; shortcuts = (, @('TunHotspot.exe', $displayName)); checkver = @{ github = 'https://github.com/lizhengyi3003/FeiChuan-Toolbox' }
     autoupdate = @{ architecture = @{ '64bit' = @{ url = ('https://github.com/lizhengyi3003/FeiChuan-Toolbox/releases/download/v$version/' + $names.Prefix + '-$version-win11-x64.zip') } } } }
 $scoop | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $packages 'feichuan-toolbox.scoop.json') -Encoding utf8
 $winget = @"
@@ -77,7 +80,7 @@ PackageVersion: $version
 PackageLocale: zh-CN
 Publisher: $publisher
 PublisherUrl: https://github.com/lizhengyi3003
-PackageName: 飞船的小工具箱
+PackageName: $displayName
 License: GPL-3.0-only
 LicenseUrl: https://github.com/lizhengyi3003/FeiChuan-Toolbox/blob/v$version/LICENSE
 ShortDescription: Windows 11 启动管理、兼容热点与 Kumiryo 配置工具箱
