@@ -11,7 +11,11 @@ public sealed record KumiryoTemplateCatalogResult(
     long Sequence,
     string CatalogHash,
     bool FromCache,
-    string Source);
+    string Source)
+{
+    public DateTimeOffset? PublishedAtUtc { get; init; }
+    public KumiryoOnlineCatalog? LastSuccessfulOnlineCheck { get; init; }
+}
 
 public sealed class KumiryoTemplateCatalog
 {
@@ -33,6 +37,7 @@ public sealed class KumiryoTemplateCatalog
     private readonly string _cacheRoot;
     private readonly IReadOnlyList<Uri> _mirrorRoots;
     private readonly string _publicKeyBase64;
+    public KumiryoOnlineCheck CheckStatus { get; private set; } = new(KumiryoOnlineCheckState.NotChecked);
 
     internal KumiryoTemplateCatalog(
         HttpClient client,
@@ -58,6 +63,10 @@ public sealed class KumiryoTemplateCatalog
             throw new InvalidDataException("Kumiryo 客户端版本格式无效。");
 
         CachePointer? currentPointer = TryReadCurrentPointer();
+        var previous = CheckStatus.LastSuccess?.ClientVersion == targetVersion ? CheckStatus.LastSuccess : null;
+        previous ??= TryReadOnlineHistory(currentPointer, targetVersion);
+        var attemptedAt = DateTimeOffset.UtcNow;
+        CheckStatus = new(offline ? KumiryoOnlineCheckState.Offline : KumiryoOnlineCheckState.Checking, attemptedAt, previous);
         Exception? lastFailure = null;
         var mirrorFailures = new List<string>();
         if (!offline)
@@ -68,10 +77,16 @@ public sealed class KumiryoTemplateCatalog
             {
                 try
                 {
-                    return await LoadFromMirror(mirrorRoot, targetVersion, currentPointer, resolveTimeout.Token);
+                    var result = await LoadFromMirror(mirrorRoot, targetVersion, currentPointer, resolveTimeout.Token);
+                    var success = new KumiryoOnlineCatalog(result.Sequence, result.CatalogHash, targetVersion, DateTimeOffset.UtcNow, mirrorRoot.Host);
+                    // A cache hit after a fresh signed online catalog check is still an online success.
+                    SaveOnlineCheck(success);
+                    CheckStatus = new(KumiryoOnlineCheckState.Succeeded, attemptedAt, success);
+                    return result with { LastSuccessfulOnlineCheck = success };
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
+                    CheckStatus = new(KumiryoOnlineCheckState.Failed, attemptedAt, previous);
                     throw;
                 }
                 catch (OperationCanceledException error)
@@ -88,6 +103,7 @@ public sealed class KumiryoTemplateCatalog
             }
         }
 
+        CheckStatus = new(offline ? KumiryoOnlineCheckState.Offline : KumiryoOnlineCheckState.Failed, attemptedAt, previous);
         var cached = TryLoadCurrentCache(targetVersion);
         if (cached is not null)
             return cached;
@@ -138,7 +154,8 @@ public sealed class KumiryoTemplateCatalog
             throw new InvalidDataException("Kumiryo 模板版本与目录登记不一致。");
 
         SaveCache(catalogBytes, signatureBytes, catalogHash, catalog.Sequence, targetVersion, templateBytes);
-        return new(template, catalog.Sequence, catalogHash, false, mirrorRoot.Host);
+        return new(template, catalog.Sequence, catalogHash, false, mirrorRoot.Host)
+        { PublishedAtUtc = DateTimeOffset.Parse(catalog.PublishedAtUtc) };
     }
 
     private void ValidateCatalog(CatalogManifest catalog)
@@ -297,6 +314,33 @@ public sealed class KumiryoTemplateCatalog
         }
     }
 
+    private void SaveOnlineCheck(KumiryoOnlineCatalog success)
+    {
+        lock (CacheWriteLock)
+        {
+            var pointer = TryReadCurrentPointer();
+            if (pointer is not null && (pointer.Sequence > success.Sequence ||
+                pointer.Sequence == success.Sequence && pointer.CatalogHash != success.CatalogHash))
+                throw new InvalidDataException("在线检查期间模板缓存已改变，请重新检查。");
+            // Keep the existing pointer schema readable by older application versions.
+            KumiryoPrivateFiles.Atomic(Path.Combine(_cacheRoot, "online-check.json"), Contract.Encode(success));
+        }
+    }
+
+    private KumiryoOnlineCatalog? TryReadOnlineHistory(CachePointer? pointer, string targetVersion)
+    {
+        if (pointer is null) return null;
+        try
+        {
+            var history = JsonSerializer.Deserialize<KumiryoOnlineCatalog>(
+                ReadBounded(Path.Combine(_cacheRoot, "online-check.json")), Contract.Json);
+            return history is not null && history.Sequence == pointer.Sequence && history.CatalogHash == pointer.CatalogHash &&
+                history.ClientVersion == targetVersion && TryReadCacheForHash(history.CatalogHash, targetVersion) is not null
+                    ? history : null;
+        }
+        catch (Exception error) when (IsCatalogFailure(error)) { return null; }
+    }
+
     private KumiryoTemplateCatalogResult? TryLoadCurrentCache(string targetVersion)
     {
         CachePointer? pointer = TryReadCurrentPointer();
@@ -338,7 +382,8 @@ public sealed class KumiryoTemplateCatalog
             KumiryoConfigPlan.Validate(template);
             if (template.Schema != entry.TemplateSchema || template.SourceVersion != targetVersion)
                 return null;
-            return new(template, catalog.Sequence, catalogHash, true, "verified-cache");
+            return new(template, catalog.Sequence, catalogHash, true, "verified-cache")
+            { PublishedAtUtc = DateTimeOffset.Parse(catalog.PublishedAtUtc) };
         }
         catch (Exception error) when (IsCatalogFailure(error))
         {

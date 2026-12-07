@@ -1,6 +1,6 @@
-# 飞船的小工具箱 · FeiChuan Toolbox
+# 飞船工作台 · FeiChuan Workbench
 
-当前版本 **1.6.6** · Windows 11 x64 · WinUI 3 / .NET 10
+当前版本 **1.6.7** · Windows 11 x64 · WinUI 3 / .NET 10
 
 [![CI](https://github.com/lizhengyi3003/FeiChuan-Toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/lizhengyi3003/FeiChuan-Toolbox/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lizhengyi3003/FeiChuan-Toolbox)](https://github.com/lizhengyi3003/FeiChuan-Toolbox/releases/latest)
@@ -8,7 +8,7 @@
 
 把启动管理、兼容热点和 Kumiryo 一键配置放在同一个 Windows 工具箱中。界面使用 WinUI 3，各工作区独立，全局设置和日志不依赖启动管理数据库。
 
-A Windows 11 desktop toolbox for startup inspection and guarded controls, hotspot sharing, and backed-up Kumiryo configuration migration. Optional Codex integration analyzes queued evidence; normal operation does not require Codex or an API key.
+FeiChuan Workbench is a Windows 11 application for startup inspection and guarded controls, hotspot sharing, and backed-up Kumiryo configuration migration. Optional Codex integration analyzes queued evidence; normal operation does not require Codex or an API key.
 
 ## 下载与安装
 
@@ -20,6 +20,8 @@ A Windows 11 desktop toolbox for startup inspection and guarded controls, hotspo
 - Release 附 WinGet/Scoop 清单供审核和本地使用；目前不代表已上架社区源、Microsoft Store 或 NuGet。
 
 下载后用 `Get-FileHash -Algorithm SHA256 <文件路径>` 与 `SHA256SUMS.txt` 对照。安装、迁移和恢复见 [使用说明](docs/guides/使用说明.txt)、[故障排查](docs/TROUBLESHOOTING.md)；构建证明验证见 [发布维护](docs/RELEASING.md)。
+
+1.6.7 起安装包名称使用 `FeiChuan-Workbench`。旧版安装身份、`TunHotspot.exe` 和已选数据目录保留；下载新安装器后可升级原安装。仓库与包管理器机器标识保持兼容。构建输出的预览、审核与清理见 [发布清理指南](docs/guides/发布清理.md)。
 
 ## 功能与边界
 

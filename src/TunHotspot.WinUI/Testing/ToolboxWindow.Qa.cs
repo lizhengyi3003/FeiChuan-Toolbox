@@ -27,6 +27,20 @@ public sealed partial class ToolboxWindow : Window
     {
         try
         {
+            string? configurationScenario = null;
+            bool configurationInteractive = page == "configuration-interactive";
+            if (page.StartsWith("configuration-", StringComparison.Ordinal))
+            {
+                configurationScenario = page["configuration-".Length..];
+                if (configurationScenario == "interactive") configurationScenario = "failed";
+                if (configurationScenario == "narrow")
+                {
+                    double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+                    AppWindow.Resize(new SizeInt32((int)(760 * scale), (int)(900 * scale)));
+                    configurationScenario = "current";
+                }
+                page = "configuration";
+            }
             if(page=="settings-narrow")
             {
                 double scale=GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this))/96.0;
@@ -85,6 +99,11 @@ public sealed partial class ToolboxWindow : Window
             }
             if (!new[] { "overview", "entries", "apps", "runtime", "pending", "alerts", "changes", "controls", "groups", "hotspot", "configuration", "settings","codex-origin","dsh-origin","startup-loading" }.Contains(page)) throw new InvalidDataException("未知验证页面。");
             await Task.Delay(1200); if(!retainSelection&&page!="startup-loading")Navigate(page); await Task.Delay(700);
+            if (page == "configuration" && _configuration is not null)
+            {
+                await _configuration.ConfigureQaScenario(configurationScenario ?? "current");
+                if (configurationInteractive) await Task.Delay(45000);
+            }
             if(Environment.GetCommandLineArgs().Contains("reliability-interactive")&&SettingsWorkspace.Content is ScrollViewer logScroll)
             {logScroll.ChangeView(null,logScroll.ScrollableHeight*0.78,null);await Task.Delay(500);page="settings-logs";}
             // RenderTargetBitmap validates this application's actual XAML tree even on a locked desktop.

@@ -79,7 +79,7 @@ function Check-Target([string]$path,[bool]$Recorded=$false){
   $exe=Join-Path $path 'TunHotspot.exe'
   if(-not(Test-Path -LiteralPath $exe)){throw '此目录包含其他内容且未确认属于工具箱，已停止。'}
   $product=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductName
-  if($product -notin @('飞船的小工具箱','TUN 热点与启动工具箱','TUN 热点助手','TunHotspot')){throw '目标程序身份未确认，已停止。'}
+  if($product -notin @('飞船工作台','飞船的小工具箱','TUN 热点与启动工具箱','TUN 热点助手','TunHotspot')){throw '目标程序身份未确认，已停止。'}
  }
  return $path
 }

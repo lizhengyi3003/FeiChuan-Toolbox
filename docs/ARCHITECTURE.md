@@ -1,6 +1,6 @@
 # 架构与文件职责
 
-当前产品版本 1.6.6；编译输出集中在仓库根目录 `.build`，本地发布与测试证据布局以 Artifacts.ps1 和 PROJECT-STRUCTURE.md 为准。历史构建不参与编译或分发。
+当前产品版本 1.6.7（飞船工作台 · FeiChuan Workbench）；编译输出集中在仓库根目录 `.build`，本地发布与测试证据布局以 Artifacts.ps1 和 PROJECT-STRUCTURE.md 为准。历史构建不参与编译或分发。
 
 三个产品工程与功能检查的编译依赖为 WinUI → Core、Engine → Core、Tests → Core；隔离集成夹具也依赖 Core，模拟客户端独立编译。Core 不引用 WinUI 或 Engine；它使用 Windows 注册表、SCM、WMI 等接口，并非跨平台库。
 
@@ -19,6 +19,8 @@ flowchart LR
 ```
 
 目录树与放置规则见 [工程目录](PROJECT-STRUCTURE.md)；文档入口见 [文档导航](README.md)。目录表示功能归属，既有类型、协议和持久化身份保持兼容。
+
+Core `ProductBrand` 提供界面中英文显示名，MSBuild 的 Product/Company 与发行名称来自 Directory.Build.props。安装 AppId、程序集/进程名、服务技术名、协议版本、数据根及模板信任公钥独立于品牌。1.6.6 的安装入口是 Inno Setup，携带并校验 Upgrade-Coordinator 和 files.sha256 后协调原安装；品牌变更不迁移用户数据目录。发布清理仅允许清单内的可重建输出，机制见 [发布清理](guides/发布清理.md)。
 
 ## 模块映射
 

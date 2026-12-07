@@ -1,0 +1,78 @@
+name: Candidate packages
+on:
+  push:
+    branches: ['codex/workbench-vnext-integration-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+jobs:
+  candidate:
+    name: Build nonofficial candidate
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/workbench-vnext-integration-20261207'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+      - name: Validate source and repository
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:CANDIDATE_SHA) { throw 'Candidate checkout identity differs.' }
+          ./tools/test/Test-Repository.ps1
+          ./tools/security/Test-Workflows.ps1
+          ./tools/test/Test-ReleaseCleanup.ps1
+          ./test.ps1
+      - name: Prepare verified installer compiler
+        run: ./tools/build/Initialize-InstallerTools.ps1
+      - name: Build and verify candidate packages
+        run: |
+          ./tools/build/Build-Release.ps1
+          ./tools/build/New-PackageMetadata.ps1 -ReleaseDirectory artifacts/current
+          ./tools/test/Test-Release.ps1
+          ./tools/test/Test-PackageMetadata.ps1 -ReleaseDirectory artifacts/current
+      - name: Record candidate provenance and exact inventory
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+          CANDIDATE_REF: ${{ github.ref }}
+          CANDIDATE_RUN: ${{ github.run_id }}
+          CANDIDATE_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $release = Get-Content -LiteralPath artifacts/current/release.json -Raw | ConvertFrom-Json
+          if ($release.sourceDirty -or $release.sourceCommit -cne $env:CANDIDATE_SHA) { throw 'Candidate package provenance differs.' }
+          $files = @(Get-ChildItem -LiteralPath artifacts/current/app,artifacts/current/packages -File -Recurse)
+          $files += Get-Item -LiteralPath artifacts/current/release.json
+          $inventory = @($files | Sort-Object FullName | ForEach-Object {
+            [ordered]@{ path = [IO.Path]::GetRelativePath((Join-Path $PWD 'artifacts/current'), $_.FullName).Replace('\', '/'); bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() }
+          })
+          [ordered]@{ official = $false; sourceCommit = $env:CANDIDATE_SHA; sourceTree = (git rev-parse 'HEAD^{tree}'); ref = $env:CANDIDATE_REF; runId = $env:CANDIDATE_RUN; runAttempt = $env:CANDIDATE_ATTEMPT; files = $inventory } |
+            ConvertTo-Json -Depth 6 | Set-Content -LiteralPath artifacts/current/candidate-provenance.json -Encoding utf8
+      - name: Upload nonofficial candidate for isolated validation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nonofficial-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/current/app/
+            artifacts/current/packages/
+            artifacts/current/release.json
+            artifacts/current/candidate-provenance.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

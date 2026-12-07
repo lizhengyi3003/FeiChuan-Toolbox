@@ -34,6 +34,8 @@ jobs:
         run: ./tools/test/Test-ReleaseNotes.ps1
       - name: Draft and public release regression checks
         run: ./tools/test/Test-GitHubReleaseValidation.ps1
+      - name: Release cleanup safety checks
+        run: ./tools/test/Test-ReleaseCleanup.ps1
   windows:
     name: Windows build and tests
     runs-on: windows-2025

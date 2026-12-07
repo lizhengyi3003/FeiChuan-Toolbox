@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <Description>飞船的小工具箱 · 采集引擎</Description>
-    <AssemblyTitle>飞船的小工具箱 · 采集引擎</AssemblyTitle>
+    <Description>$(Product) · 采集引擎</Description>
+    <AssemblyTitle>$(Product) · 采集引擎</AssemblyTitle>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier><PlatformTarget>x64</PlatformTarget><SelfContained>true</SelfContained>
   </PropertyGroup>
   <ItemGroup>

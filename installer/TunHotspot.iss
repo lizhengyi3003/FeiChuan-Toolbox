@@ -14,13 +14,13 @@
 
 [Setup]
 AppId={{8EE42691-81B4-4A6F-A115-9961835E1D45}
-AppName=飞船的小工具箱
+AppName=飞船工作台
 AppVersion={#AppVersion}
-AppVerName=飞船的小工具箱 {#AppVersion}
-AppPublisher=飞船的小工具箱
-VersionInfoDescription=飞船的小工具箱安装程序
+AppVerName=飞船工作台 {#AppVersion}
+AppPublisher=飞船工作台
+VersionInfoDescription=FeiChuan Workbench 安装程序
 DefaultDirName={code:DefaultInstallDirectory}
-DefaultGroupName=飞船的小工具箱
+DefaultGroupName=飞船工作台
 UsePreviousGroup=no
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
@@ -62,9 +62,9 @@ Source: "{#ProjectRoot}\installer\scripts\Upgrade-Coordinator.ps1"; Flags: dontc
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\飞船的小工具箱"; Filename: "{app}\TunHotspot.exe"; WorkingDir: "{app}"; AppUserModelID: "TunHotspot.WinUI"
+Name: "{group}\飞船工作台"; Filename: "{app}\TunHotspot.exe"; WorkingDir: "{app}"; AppUserModelID: "TunHotspot.WinUI"
 Name: "{group}\使用说明"; Filename: "{app}\使用说明.txt"
-Name: "{autodesktop}\飞船的小工具箱"; Filename: "{app}\TunHotspot.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "TunHotspot.WinUI"
+Name: "{autodesktop}\飞船工作台"; Filename: "{app}\TunHotspot.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "TunHotspot.WinUI"
 
 [UninstallRun]
 Filename: "{app}\TunHotspot.exe"; Parameters: "--uninstall-user-integration"; Flags: runhidden waituntilterminated; RunOnceId: "TunHotspot.UserIntegration.v1"
@@ -384,6 +384,16 @@ begin
   GuideTarget := ExpandConstant('{app}\使用说明.txt');
   RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\TUN 热点与启动工具箱.lnk'), AppTarget);
   RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\TUN 热点助手.lnk'), AppTarget);
+  RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\飞船的小工具箱.lnk'), AppTarget);
+  RemoveOwnedLegacyShortcut(ExpandConstant('{commondesktop}\飞船的小工具箱.lnk'), AppTarget);
+  OldGroup := ExpandConstant('{userprograms}\飞船的小工具箱');
+  RemoveOwnedLegacyShortcut(OldGroup + '\飞船的小工具箱.lnk', AppTarget);
+  RemoveOwnedLegacyShortcut(OldGroup + '\使用说明.lnk', GuideTarget);
+  RemoveDir(OldGroup); // Preserve other links/files in a legacy-named group.
+  OldGroup := ExpandConstant('{commonprograms}\飞船的小工具箱');
+  RemoveOwnedLegacyShortcut(OldGroup + '\飞船的小工具箱.lnk', AppTarget);
+  RemoveOwnedLegacyShortcut(OldGroup + '\使用说明.lnk', GuideTarget);
+  RemoveDir(OldGroup);
   OldGroup := ExpandConstant('{userprograms}\TUN 热点与启动工具箱');
   RemoveOwnedLegacyShortcut(OldGroup + '\TUN 热点与启动工具箱.lnk', AppTarget);
   RemoveOwnedLegacyShortcut(OldGroup + '\使用说明.lnk', GuideTarget);

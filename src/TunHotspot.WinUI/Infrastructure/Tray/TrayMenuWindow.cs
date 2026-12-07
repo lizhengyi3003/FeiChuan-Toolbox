@@ -39,7 +39,7 @@ internal sealed class TrayMenuWindow : Window
     internal TrayMenuWindow(TrayMenuState state, Action<string> command)
     {
         _command = command;
-        Title = "飞船的小工具箱 · 托盘菜单";
+        Title = $"{ProductBrand.DisplayName} · 托盘菜单";
         ExtendsContentIntoTitleBar = true;
         AppWindow.IsShownInSwitchers = false;
         var presenter = (OverlappedPresenter)AppWindow.Presenter;
