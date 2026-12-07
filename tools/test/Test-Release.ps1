@@ -82,7 +82,9 @@ $setupVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-ReleaseFi
 if ($setupVersion -ne $version) { throw '安装器自身的产品版本未对齐。' }
 $names = Get-DistributionNames -RepositoryRoot $root -Version $version
 if ([IO.Path]::GetFileName($bundle.installer.file) -cne $names.Installer -or [IO.Path]::GetFileName($bundle.portable.file) -cne $names.Portable) { throw '公开包名称与统一发行前缀不一致。' }
-if ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-ReleaseFile $bundle.installer.file)).ProductName -cne $displayName) { throw '安装器显示品牌未对齐。' }
+# Inno Setup reserves and pads version-resource strings with trailing spaces.
+$setupName = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-ReleaseFile $bundle.installer.file)).ProductName.Trim()
+if ($setupName -cne $displayName) { throw "安装器显示品牌未对齐：$setupName" }
 Add-Type -AssemblyName System.IO.Compression
 $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-ReleaseFile $bundle.portable.file))
 try {
