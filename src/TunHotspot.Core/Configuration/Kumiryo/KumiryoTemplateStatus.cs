@@ -1,0 +1,65 @@
+namespace TunHotspot.Core;
+
+public enum KumiryoTemplateOrigin { Bundled, Local, OfficialOnline, VerifiedCache }
+public enum KumiryoOnlineCheckState { NotChecked, Checking, Succeeded, Failed, Offline }
+
+public sealed record KumiryoOnlineCatalog(long Sequence, string CatalogHash, string ClientVersion,
+    DateTimeOffset CheckedAtUtc, string Source);
+
+public sealed record KumiryoOnlineCheck(KumiryoOnlineCheckState State, DateTimeOffset? AttemptedAtUtc = null,
+    KumiryoOnlineCatalog? LastSuccess = null);
+
+public sealed record KumiryoTemplateSelection(KumiryoTemplateOrigin Origin, string ClientVersion,
+    long? Sequence = null, string CatalogHash = "", DateTimeOffset? PublishedAtUtc = null, string Source = "")
+{
+    public string DisplayName => Origin switch
+    {
+        KumiryoTemplateOrigin.OfficialOnline => $"官方线上模板 · Kumiryo {ClientVersion}",
+        KumiryoTemplateOrigin.VerifiedCache => $"官方模板缓存 · Kumiryo {ClientVersion}",
+        KumiryoTemplateOrigin.Local => $"本机自定义模板 · Kumiryo {ClientVersion}",
+        _ => $"随包备用模板 · Kumiryo {ClientVersion}"
+    };
+}
+
+public sealed record KumiryoTemplateFreshness(string Title, string Detail, bool ConfirmedCurrent);
+
+public static class KumiryoTemplateStatus
+{
+    public static readonly TimeSpan OnlineCheckLifetime = TimeSpan.FromHours(24);
+
+    public static KumiryoTemplateFreshness Freshness(KumiryoTemplateSelection selected,
+        KumiryoOnlineCheck check, DateTimeOffset now)
+    {
+        var last = check.LastSuccess;
+        string history = last is null ? "尚无成功在线检查记录。" :
+            $"最近成功：目录 {last.Sequence} · Kumiryo {last.ClientVersion} · {last.CheckedAtUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}。";
+        if (check.State != KumiryoOnlineCheckState.Succeeded)
+        {
+            string title = check.State switch
+            {
+                KumiryoOnlineCheckState.Checking => "正在检查线上目录",
+                KumiryoOnlineCheckState.Failed => "本次在线检查失败",
+                KumiryoOnlineCheckState.Offline => "离线，未确认线上最新目录",
+                _ => "尚未检查线上目录"
+            };
+            return new(title, history + " 仅验证缓存不能确认当前线上是否有更新。", false);
+        }
+        if (last is null || now < last.CheckedAtUtc || now - last.CheckedAtUtc > OnlineCheckLifetime)
+            return new("在线检查已过期，请重新检查", history, false);
+        bool same = (selected.Origin is KumiryoTemplateOrigin.OfficialOnline or KumiryoTemplateOrigin.VerifiedCache) &&
+            selected.Sequence == last.Sequence && selected.CatalogHash == last.CatalogHash &&
+            selected.ClientVersion == last.ClientVersion;
+        return same
+            ? new("已与本次在线检查的最新目录一致", history + " 此结论对应检查时刻。", true)
+            : new("线上目录已检查，当前选用其他模板", history + " 当前选用模板保持独立。", false);
+    }
+
+    public static string SettingsTitle(KumiryoPreview preview) => preview.NeedsAdministrator ? "持久设置尚待管理员核验" :
+        preview.Blocks.Count > 0 ? "持久设置检查未完成" : preview.Differences.Count == 0
+            ? "持久设置与所选模板一致" : $"持久设置有 {preview.Differences.Count} 处差异";
+
+    public const string SettingsBoundary = "按所选模板的保留策略比较。一致不代表曾执行应用，也不代表运行核心已经核验。";
+
+    public static IReadOnlyList<KumiryoCheck> OrderChecks(IEnumerable<KumiryoCheck> checks) =>
+        checks.OrderBy(check => check.State == "失败" || check.State == "不一致" ? 0 : check.State == "通过" ? 2 : 1).ToList();
+}

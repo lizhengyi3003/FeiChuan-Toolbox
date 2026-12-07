@@ -1,14 +1,15 @@
 <Window x:Class="TunHotspot.ToolboxWindow"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:core="using:TunHotspot.Core"
  xmlns:automation="using:Microsoft.UI.Xaml.Automation"
- Title="飞船的小工具箱">
+ Title="飞船工作台">
  <Grid x:Name="ShellRoot" Background="Transparent">
   <Grid.RowDefinitions><RowDefinition Height="40"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid x:Name="TitleArea" Background="Transparent" Padding="18,0,130,0">
    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
     <Image Source="ms-appx:///Assets/TunHotspot.png" Width="22" Height="22"/>
-    <TextBlock Text="飞船的小工具箱" FontSize="13"/>
+    <TextBlock Text="{x:Bind core:ProductBrand.DisplayName}" FontSize="13"/>
     <TextBlock x:Name="VersionLabel" Text="启动管理" FontSize="12" Opacity="0.6"/>
    </StackPanel>
   </Grid>

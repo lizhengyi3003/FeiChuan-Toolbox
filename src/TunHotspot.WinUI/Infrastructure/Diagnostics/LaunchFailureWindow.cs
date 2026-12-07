@@ -19,7 +19,7 @@ internal sealed class LaunchFailureWindow : Window
 
     internal LaunchFailureWindow(Func<Task> retry)
     {
-        Title = "飞船的小工具箱 · 启动诊断";
+        Title = $"{TunHotspot.Core.ProductBrand.DisplayName} · 启动诊断";
         var retryButton = new Button { Content = "重试打开" };
         AutomationProperties.SetAutomationId(retryButton, "LaunchFailure.Retry");
         retryButton.Click += async (_, _) => { retryButton.IsEnabled = false; try { await retry(); } finally { retryButton.IsEnabled = true; } };
