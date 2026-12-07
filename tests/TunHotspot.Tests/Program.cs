@@ -25,7 +25,7 @@ void Rejected(Action action,string message){try{action();}catch(Exception ex)whe
 if(args is ["--kumiryo-template-catalog"])
 {
  var catalogRoot=Path.Combine(Path.GetTempPath(),"TunHotspot-template-catalog-tests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(catalogRoot);
- try{await KumiryoConfigTests.RunTemplateCatalogOnly(catalogRoot,Check);Console.WriteLine($"PASS {passed} template catalog checks");}
+ try{await KumiryoConfigTests.RunTemplateCatalogOnly(catalogRoot,Check);await KumiryoTemplateStatusTests.Run(catalogRoot,Check);Console.WriteLine($"PASS {passed} template catalog checks");}
  finally{if(Directory.Exists(catalogRoot))Directory.Delete(catalogRoot,true);}
  return;
 }

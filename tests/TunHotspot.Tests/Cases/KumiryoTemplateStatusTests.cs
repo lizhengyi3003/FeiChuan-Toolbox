@@ -105,6 +105,28 @@ internal static class KumiryoTemplateStatusTests
         check(handler.Requests == requests && restarted.CheckStatus.State == KumiryoOnlineCheckState.Offline &&
             restarted.CheckStatus.LastSuccess?.CheckedAtUtc == lastSuccess?.CheckedAtUtc,
             "重新打开后离线只读真实成功记录，不用缓存写入时间冒充联网时间");
+        var pointerJson = File.ReadAllText(Path.Combine(root, "current.json"));
+        var strictLegacy = Contract.Decode<LegacyPointer>(pointerJson);
+        check(strictLegacy.Sequence == 3 && strictLegacy.CatalogHash == lastSuccess!.CatalogHash,
+            "1.6.6同款严格Contract.Json读取新版缓存指针成功");
+        string historyPath = Path.Combine(root, "online-check.json");
+        string genuineHistory = File.ReadAllText(historyPath);
+        foreach (var forged in new[] { lastSuccess! with { Sequence = 2 }, lastSuccess! with { CatalogHash = new string('f', 64) },
+                     lastSuccess! with { ClientVersion = "0.2.5" } })
+        {
+            File.WriteAllText(historyPath, Contract.Encode(forged));
+            var mismatch = new KumiryoTemplateCatalog(client, root, mirrors, publicKey);
+            await mismatch.ResolveAsync("0.2.6", offline: true);
+            check(mismatch.CheckStatus.LastSuccess is null, "伪旧历史记录与已验签目录身份或目标版本不符时拒绝复用");
+        }
+        File.WriteAllText(historyPath, genuineHistory);
+        var fakeFuture = lastSuccess! with { CheckedAtUtc = DateTimeOffset.UtcNow.AddDays(2) };
+        File.WriteAllText(historyPath, Contract.Encode(fakeFuture));
+        var future = new KumiryoTemplateCatalog(client, root, mirrors, publicKey);
+        await future.ResolveAsync("0.2.6", offline: true);
+        var futureSelection = new KumiryoTemplateSelection(KumiryoTemplateOrigin.VerifiedCache, "0.2.6", 3, fakeFuture.CatalogHash);
+        check(!KumiryoTemplateStatus.Freshness(futureSelection, future.CheckStatus, DateTimeOffset.UtcNow).ConfirmedCurrent,
+            "本地存在未来时间成功记录也不能把离线状态绿标最新");
         File.Delete(Path.Combine(root, "online-check.json"));
         var legacy = new KumiryoTemplateCatalog(client, root, mirrors, publicKey);
         await legacy.ResolveAsync("0.2.6", offline: true);
@@ -114,6 +136,8 @@ internal static class KumiryoTemplateStatusTests
         catch (IOException) { check(unavailable.CheckStatus.State == KumiryoOnlineCheckState.Failed &&
             unavailable.CheckStatus.LastSuccess is null, "无缓存的在线失败也保留明确失败状态"); }
     }
+
+    private sealed record LegacyPointer(string CatalogHash, long Sequence);
 
     private sealed class Handler(Dictionary<string, byte[]> objects) : HttpMessageHandler
     {
