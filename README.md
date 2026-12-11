@@ -83,3 +83,8 @@ artifacts/    本地发布包、历史归档、日志与备份，全部忽略，
 ## 许可证
 
 项目自有源码使用 [GNU GPL v3.0 only](LICENSE)。第三方依赖、微软运行时和开发工具保留各自许可，见 [第三方声明](docs/THIRD-PARTY-NOTICES.md)。分发衍生作品时请遵守对应许可证及源码提供要求。
+
+
+## 项目维护
+
+[开发与自动化约定](docs/DEVELOPMENT.md) · [项目导航](https://github.com/lizhengyi3003)

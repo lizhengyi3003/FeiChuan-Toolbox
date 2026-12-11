@@ -20,7 +20,7 @@
     "allow_squash_merge": true,
     "allow_merge_commit": false,
     "allow_rebase_merge": false,
-    "allow_auto_merge": false,
+    "allow_auto_merge": true,
     "allow_update_branch": true,
     "delete_branch_on_merge": true,
     "homepage": "https://github.com/lizhengyi3003/FeiChuan-Toolbox/wiki",
@@ -113,12 +113,7 @@
           "protected_branches": false,
           "custom_branch_policies": true
         },
-        "reviewers": [
-          {
-            "type": "User",
-            "id": 81514724
-          }
-        ],
+        "reviewers": [],
         "prevent_self_review": false,
         "can_admins_bypass": false
       }
