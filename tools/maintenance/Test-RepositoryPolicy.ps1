@@ -44,7 +44,11 @@ foreach ($request in $policy.requests) {
         $expected = @{can_admins_bypass=$request.body.can_admins_bypass;deployment_branch_policy=$request.body.deployment_branch_policy}
         $review = @($actual.protection_rules | Where-Object { $_.type -eq 'required_reviewers' })
         $reviewers = @($review.reviewers | ForEach-Object { @{type=$_.type;id=$_.reviewer.id} })
-        if ($review.Count -ne 1 -or -not (Test-Subset $request.body.reviewers $reviewers) -or $review[0].prevent_self_review -ne $request.body.prevent_self_review) { $failures.Add('Release reviewer policy') }
+        if (@($request.body.reviewers).Count -eq 0) {
+            if ($review.Count -ne 0) { $failures.Add('Unexpected manual release approval') }
+        } elseif ($review.Count -ne 1 -or -not (Test-Subset $request.body.reviewers $reviewers) -or $review[0].prevent_self_review -ne $request.body.prevent_self_review) {
+            $failures.Add('Release reviewer policy')
+        }
     }
     if ($null -ne $expected -and -not (Test-Subset $expected $actual)) { $failures.Add($path) }
 }

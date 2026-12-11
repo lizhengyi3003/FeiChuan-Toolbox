@@ -113,12 +113,7 @@
           "protected_branches": false,
           "custom_branch_policies": true
         },
-        "reviewers": [
-          {
-            "type": "User",
-            "id": 81514724
-          }
-        ],
+        "reviewers": [],
         "prevent_self_review": false,
         "can_admins_bypass": false
       }
