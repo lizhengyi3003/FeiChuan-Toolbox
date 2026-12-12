@@ -16,9 +16,11 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private readonly Window _owner;
     private readonly bool _qa;
     private readonly DispatcherTimer _poll = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private readonly CancellationTokenSource _lifetimeStop = new();
     private readonly List<Button> _actions = [];
     private readonly Button _apply, _restore, _recover, _exportLog, _install, _previewAction;
     private KumiryoTemplate _template;
+    private string _serializedTemplateJson = "";
     private KumiryoTarget? _target;
     private KumiryoPreview? _preview;
     private readonly KumiryoTemplateCatalog _catalog = KumiryoTemplateCatalog.CreateDefault();
@@ -63,7 +65,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         Add(templateButtons, "导出模板", "Configuration.Export", ExportTemplate);
         Add(templateButtons, "使用随包备用模板", "Configuration.Reset", async () =>
         {
-            _template = KumiryoConfigPlan.Embedded(_target?.Version);
+            SetTemplate(KumiryoConfigPlan.Embedded(_target?.Version));
             _selection = new(KumiryoTemplateOrigin.Bundled, _template.SourceVersion);
             if (!_qa) KumiryoConfiguration.ClearSavedTemplate();
             await Check();
@@ -78,19 +80,24 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         HistoryActionHost.Content = historyActions;
         _poll.Tick += async (_, _) => await Poll();
         _freshnessTimer.Tick += (_, _) => ShowTemplateStatus();
-        Loaded += async (_, _) =>
+        Loaded += async (_, _) => await InitializeAsync();
+    }
+    private async Task InitializeAsync()
+    {
+        if (_loaded || _disposed) return;
+        _loaded = true;
+        _freshnessTimer.Start();
+        _actionRunning = true;
+        UpdateButtons();
+        try
         {
-            if (_loaded || _disposed) return;
-            _loaded = true;
-            _freshnessTimer.Start();
-            _actionRunning = true; UpdateButtons();
             if (!_qa)
             {
                 try { await DetectClientAndTemplate(); }
+                catch (OperationCanceledException) when (_disposed) { return; }
                 catch (Exception ex) { Tell("本机检测未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Warning); }
             }
             await Check();
-            _actionRunning = false;
             if (_disposed) return;
             RefreshHistory();
             if (!_qa && KumiryoConfiguration.History().FirstOrDefault(x => !x.Finished) is KumiryoReport pending)
@@ -104,13 +111,24 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
                 try { await OfferInstallation(); }
                 catch (Exception ex) { Tell("Kumiryo 安装未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Error); }
             }
-        };
+        }
+        catch (OperationCanceledException) when (_disposed) { }
+        catch (Exception ex)
+        {
+            if (!_disposed) Tell("配置页面首次检查未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Warning);
+        }
+        finally
+        {
+            _actionRunning = false;
+            if (!_disposed) UpdateButtons();
+        }
     }
     private async Task DetectClientAndTemplate()
     {
-        _target = await Task.Run(KumiryoConfiguration.Discover);
-        var savedTemplate = await Task.Run(() => KumiryoConfiguration.SavedTemplate(_target.Version));
-        _template = savedTemplate ?? KumiryoConfigPlan.Embedded(_target.Version);
+        CancellationToken cancellationToken = _lifetimeStop.Token;
+        _target = await Task.Run(KumiryoConfiguration.Discover, cancellationToken);
+        var savedTemplate = await Task.Run(() => KumiryoConfiguration.SavedTemplate(_target.Version), cancellationToken);
+        SetTemplate(savedTemplate ?? KumiryoConfigPlan.Embedded(_target.Version));
         _selection = new(savedTemplate is null ? KumiryoTemplateOrigin.Bundled : KumiryoTemplateOrigin.Local, _template.SourceVersion);
         try
         {
@@ -126,12 +144,12 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     {
         _onlineCheck = _onlineCheck with { State = KumiryoOnlineCheckState.Checking };
         ShowTemplateStatus();
-        try { return await _catalog.ResolveAsync(_target!.Version); }
+        try { return await _catalog.ResolveAsync(_target!.Version, cancellationToken: _lifetimeStop.Token); }
         finally { _onlineCheck = _catalog.CheckStatus; if (!_disposed) ShowTemplateStatus(); }
     }
     private void SelectOfficial(KumiryoTemplateCatalogResult result)
     {
-        _template = result.Template;
+        SetTemplate(result.Template);
         _selection = new(result.FromCache ? KumiryoTemplateOrigin.VerifiedCache : KumiryoTemplateOrigin.OfficialOnline,
             result.Template.SourceVersion, result.Sequence, result.CatalogHash, result.PublishedAtUtc, result.Source);
     }
@@ -215,8 +233,11 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             try { await run(); }
             catch (Exception ex)
             {
-                var incident = new DiagnosticLog(AppLog.DataRoot).Record("Kumiryo：" + label, ex);
-                Tell("操作未完成", KumiryoConfiguration.SafeError(ex) + $"\n错误编号：{incident.Id}\n日志：{incident.LogPath}", InfoBarSeverity.Error);
+                if (!_disposed)
+                {
+                    var incident = new DiagnosticLog(AppLog.DataRoot).Record("Kumiryo：" + label, ex);
+                    Tell("操作未完成", KumiryoConfiguration.SafeError(ex) + $"\n错误编号：{incident.Id}\n日志：{incident.LogPath}", InfoBarSeverity.Error);
+                }
             }
             finally { _actionRunning = false; if (!_disposed) UpdateButtons(); }
         };
@@ -226,11 +247,11 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     {
         if (_busy || _disposed) return;
         ShowTemplateStatus();
-        TemplateJson.Text = _template.Settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        if (TemplateJsonExpander.IsExpanded) RefreshTemplateJson();
         if (_qa)
         {
             _target = new() { Executable = @"C:\Apps\Kumiryo\kumiryo.exe", Preferences = @"C:\Users\Example\AppData\Roaming\com.kumiryo\Kumiryo\shared_preferences.json", Version = "0.2.6" };
-            _template = KumiryoConfigPlan.Embedded("0.2.6");
+            SetTemplate(KumiryoConfigPlan.Embedded("0.2.6"));
             var config = (JsonObject)_template.Settings.DeepClone();
             if (_qaScenario == "differences") config["patchClashConfig"]!["tun"]!["enable"] = false;
             _preview = new() { Target = _target, Rules = 95, Checks = KumiryoConfiguration.VerifyModules(config, _template),
@@ -238,7 +259,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             ConfigureQaStatus();
             ShowTemplateStatus();
         }
-        else _preview = await Task.Run(() => { _target ??= KumiryoConfiguration.Discover(); return KumiryoConfiguration.Preview(_target, _template); });
+        else _preview = await Task.Run(() => { _target ??= KumiryoConfiguration.Discover(); return KumiryoConfiguration.Preview(_target, _template); }, _lifetimeStop.Token);
         if (_disposed) return;
         _install.Visibility = !_qa && _target is not null && KumiryoInstaller.ShouldOffer(_target)
             ? Visibility.Visible : Visibility.Collapsed;
@@ -456,7 +477,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task CaptureTemplate()
     {
         if (_qa || _target is null) return;
-        _template = await Task.Run(() => KumiryoConfiguration.Capture(_target)); KumiryoConfiguration.SaveTemplate(_template);
+        SetTemplate(await Task.Run(() => KumiryoConfiguration.Capture(_target))); KumiryoConfiguration.SaveTemplate(_template);
         _selection = new(KumiryoTemplateOrigin.Local, _template.SourceVersion); await Check();
         Tell("本机模板已更新", "九个设置模块已保存，未导出账号、订阅或登录凭据。", InfoBarSeverity.Success);
     }
@@ -466,7 +487,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         var file = await picker.PickSingleFileAsync(); if (file is null) return;
         if (new FileInfo(file.Path).Length > 1024 * 1024) throw new InvalidDataException("模板过大。");
         var template = Contract.Decode<KumiryoTemplate>(await File.ReadAllTextAsync(file.Path)); KumiryoConfigPlan.Validate(template);
-        KumiryoConfiguration.SaveTemplate(template); _template = template;
+        KumiryoConfiguration.SaveTemplate(template); SetTemplate(template);
         _selection = new(KumiryoTemplateOrigin.Local, _template.SourceVersion); await Check();
     }
     private async Task ExportTemplate()
@@ -498,6 +519,27 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         catch (Exception ex) { Tell("无法选择配置", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Error); }
     }
     private void Tell(string title, string detail, InfoBarSeverity severity) { Notice.Title = title; Notice.Message = detail; Notice.Severity = severity; Notice.IsOpen = true; }
+    private void TemplateJsonExpander_Expanding(Expander sender, ExpanderExpandingEventArgs e) => RefreshTemplateJson();
+    private void SetTemplate(KumiryoTemplate template)
+    {
+        if (ReferenceEquals(_template, template)) return;
+        _template = template;
+        _serializedTemplateJson = "";
+        if (TemplateJson is not null) TemplateJson.Text = "";
+    }
+    private void RefreshTemplateJson()
+    {
+        if (_serializedTemplateJson.Length == 0)
+            _serializedTemplateJson = _template.Settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        TemplateJson.Text = _serializedTemplateJson;
+    }
     private void Privilege_Changed(object sender, RoutedEventArgs e) { if (_loaded) UpdateButtons(); }
-    public void Dispose() { _disposed = true; _poll.Stop(); _freshnessTimer.Stop(); _worker?.Dispose(); _worker = null; }
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _lifetimeStop.Cancel();
+        _poll.Stop(); _freshnessTimer.Stop(); _worker?.Dispose(); _worker = null;
+        _lifetimeStop.Dispose();
+    }
 }
