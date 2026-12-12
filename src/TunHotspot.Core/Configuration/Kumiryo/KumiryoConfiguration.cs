@@ -64,6 +64,8 @@ public static class KumiryoConfiguration
             KumiryoClient.CheckClientIdentity(target);
             string text = KumiryoPrivateFiles.Read(target.Preferences); var preferences = KumiryoConfigPlan.ReadPreferences(text); var config = KumiryoConfigPlan.Settings(preferences);
             result.FileHash = Contract.Hash(text); result.TemplateHash = KumiryoConfigPlan.TemplateHash(template);
+            result.UnmanagedTargetFieldCount = KumiryoConfigPlan.UnmanagedTargetFieldCount(config, template);
+            result.PolicyPreservedArrayCount = KumiryoConfigPlan.PolicyPreservedArrayCount(config, template);
             if (template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } rules)
                 result.Rules = rules.Count;
             foreach (var module in KumiryoConfigPlan.Modules)

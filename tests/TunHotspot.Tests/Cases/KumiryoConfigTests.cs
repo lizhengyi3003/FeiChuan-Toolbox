@@ -85,6 +85,7 @@ internal static class KumiryoConfigTests
     public static async Task RunTemplateCatalogOnly(string testRoot, Action<bool, string> check)
     {
         await VerifyTemplateCatalog(testRoot, check);
+        VerifyCurrentVersion(check);
         KumiryoConfiguration.FixtureRoot.Value = Path.Combine(testRoot, "saved-template-preferences");
         try
         {
@@ -133,6 +134,96 @@ internal static class KumiryoConfigTests
             !KumiryoInstaller.ShouldOffer(new() { Executable = "kumiryo.exe", Version = "0.2.6" }),
             "安装提示仅针对未安装和低于内置版本的客户端");
         VerifyVersion026(check);
+        VerifyCoverageAndNullPresence(check);
+    }
+    private static void VerifyCoverageAndNullPresence(Action<bool, string> check)
+    {
+        var template = KumiryoConfigPlan.Embedded("0.2.6");
+        var preferences = Fixture(template);
+        var config = KumiryoConfigPlan.Settings(preferences);
+        config["appSettingProps"]!["futureGroup"] = new JsonObject
+        {
+            ["flag"] = true,
+            ["nested"] = new JsonObject { ["value"] = "local" },
+            ["items"] = new JsonArray("one", "two")
+        };
+        config["networkProps"]!["futureFlag"] = false;
+        config["patchClashConfig"]!["dns"]!["futureNull"] = null;
+        preferences["flutter.config"] = config.ToJsonString();
+        var mergedRoot = KumiryoConfigPlan.Merge(preferences, template);
+        var merged = KumiryoConfigPlan.Settings(mergedRoot);
+        int unmanagedCount = KumiryoConfigPlan.UnmanagedTargetFieldCount(config, template);
+        check(unmanagedCount == 6, $"模板未管理模块字段按叶项计数（{unmanagedCount}）");
+        check(JsonNode.DeepEquals(config["appSettingProps"]!["futureGroup"], merged["appSettingProps"]!["futureGroup"]),
+            "合并保留模板外的嵌套对象字段");
+        check(JsonNode.DeepEquals(config["networkProps"]!["futureFlag"], merged["networkProps"]!["futureFlag"]),
+            "合并保留模板外的模块字段");
+        check(merged["patchClashConfig"]!["dns"]!.AsObject().ContainsKey("futureNull") &&
+            merged["patchClashConfig"]!["dns"]!["futureNull"] is null,
+            "合并保留模板外的显式 null 字段");
+        check(KumiryoConfigPlan.ProtectedContentEqual(preferences, mergedRoot),
+            "配置合并保留模块外账号、订阅与插件内容");
+
+        var policyTemplate = KumiryoConfigPlan.Embedded("0.2.6");
+        policyTemplate.PreserveExistingRules = policyTemplate.PreserveDnsSelection = true;
+        var policyPreferences = Fixture(policyTemplate);
+        var policyConfig = KumiryoConfigPlan.Settings(policyPreferences);
+        policyConfig["globalAddedRules"] = new JsonArray(new JsonObject { ["value"] = "DOMAIN,fixture.invalid,DIRECT" });
+        var policyDns = (JsonObject)policyConfig["patchClashConfig"]!["dns"]!;
+        foreach (string key in KumiryoConfigPlan.DnsSelectionKeys) policyDns[key] = new JsonArray("192.0.2.53");
+        check(KumiryoConfigPlan.PolicyPreservedArrayCount(policyConfig, policyTemplate) == 4,
+            "预览单独统计由规则与三组 DNS 保留策略跳过的本机数组");
+
+        var arrayTemplate = KumiryoConfigPlan.Embedded("0.2.6");
+        var arrayPreferences = Fixture(arrayTemplate);
+        var arrayConfig = KumiryoConfigPlan.Settings(arrayPreferences);
+        arrayConfig["networkProps"]!["bypassDomain"] = new JsonArray("local.example");
+        arrayTemplate.Settings["networkProps"]!["bypassDomain"] = new JsonArray("template.example");
+        var sameCountDifference = KumiryoConfigPlan.Differences(arrayConfig, arrayTemplate)
+            .Single(x => x.Path == "/networkProps/bypassDomain");
+        check(sameCountDifference.Before == "列表（1 项）" && sameCountDifference.After == "列表（1 项；元素内容不同）",
+            "同长度但元素不同的数组在预览中明确显示内容变化");
+
+        var nullTemplate = KumiryoConfigPlan.Embedded("0.2.6");
+        var nullPreferences = Fixture(nullTemplate);
+        var nullConfig = KumiryoConfigPlan.Settings(nullPreferences);
+        nullTemplate.Settings["appSettingProps"]!["optionalNull"] = null;
+        nullTemplate.Settings["patchClashConfig"]!["dns"]!["nestedOptionalNull"] = null;
+        var nullDifferences = KumiryoConfigPlan.Differences(nullConfig, nullTemplate);
+        var appNullDifference = nullDifferences.Single(x => x.Path == "/appSettingProps/optionalNull");
+        var dnsNullDifference = nullDifferences.Single(x => x.Path == "/patchClashConfig/dns/nestedOptionalNull");
+        var nullMergedRoot = KumiryoConfigPlan.Merge(nullPreferences, nullTemplate);
+        var nullMerged = KumiryoConfigPlan.Settings(nullMergedRoot);
+        check(appNullDifference.Before == "未设置" && appNullDifference.After == "显式空值" &&
+            dnsNullDifference.Before == "未设置" && dnsNullDifference.After == "显式空值" &&
+            nullDifferences.Count > 0 &&
+            nullMerged["appSettingProps"]!.AsObject().ContainsKey("optionalNull") && nullMerged["appSettingProps"]!["optionalNull"] is null &&
+            nullMerged["patchClashConfig"]!["dns"]!.AsObject().ContainsKey("nestedOptionalNull") && nullMerged["patchClashConfig"]!["dns"]!["nestedOptionalNull"] is null &&
+            KumiryoConfigPlan.ProtectedContentEqual(nullPreferences, nullMergedRoot),
+            "缺失字段到显式 null 的根与嵌套写入均列入预览并保持保护内容");
+        var driftedNullRoot = (JsonObject)nullMergedRoot.DeepClone();
+        var driftedNullConfig = KumiryoConfigPlan.Settings(driftedNullRoot);
+        driftedNullConfig["appSettingProps"]!.AsObject().Remove("optionalNull");
+        driftedNullRoot["flutter.config"] = driftedNullConfig.ToJsonString();
+        Reject(() => KumiryoConfigPlan.Restore(driftedNullRoot, nullPreferences, nullTemplate), check,
+            "恢复检测显式 null 字段从存在变为缺失的冲突");
+
+        var existingNullTemplate = KumiryoConfigPlan.Embedded("0.2.6");
+        var existingNullPreferences = Fixture(existingNullTemplate);
+        var existingNullConfig = KumiryoConfigPlan.Settings(existingNullPreferences);
+        existingNullTemplate.Settings["appSettingProps"]!["explicitNull"] = null;
+        existingNullConfig["appSettingProps"]!["explicitNull"] = null;
+        existingNullPreferences["flutter.config"] = existingNullConfig.ToJsonString();
+        var existingNullDifferences = KumiryoConfigPlan.Differences(existingNullConfig, existingNullTemplate);
+        var existingNullMerged = KumiryoConfigPlan.Settings(KumiryoConfigPlan.Merge(existingNullPreferences, existingNullTemplate));
+        check(existingNullDifferences.All(x => x.Path != "/appSettingProps/explicitNull") &&
+            existingNullMerged["appSettingProps"]!.AsObject().ContainsKey("explicitNull") && existingNullMerged["appSettingProps"]!["explicitNull"] is null,
+            "目标已存在的显式 null 与模板显式 null 相同，预览不误报且合并保留其存在状态");
+        existingNullTemplate.Settings["appSettingProps"]!["explicitNull"] = false;
+        var nullToValue = KumiryoConfigPlan.Differences(existingNullConfig, existingNullTemplate)
+            .Single(x => x.Path == "/appSettingProps/explicitNull");
+        check(nullToValue.Before == "显式空值" && nullToValue.After == "关闭",
+            "已有显式 null 被模板非空值替换时，预览明确保留原字段存在语义");
     }
     private static async Task VerifyTemplateCatalog(string testRoot, Action<bool, string> check)
     {

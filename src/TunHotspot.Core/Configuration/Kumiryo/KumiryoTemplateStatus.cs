@@ -57,11 +57,11 @@ public static class KumiryoTemplateStatus
             : new("线上目录已检查，当前选用其他模板", history + " 当前选用模板保持独立。", false);
     }
 
-    public static string SettingsTitle(KumiryoPreview preview) => preview.NeedsAdministrator ? "持久设置尚待管理员核验" :
-        preview.Blocks.Count > 0 ? "持久设置检查未完成" : preview.Differences.Count == 0
-            ? "持久设置与所选模板一致" : $"持久设置有 {preview.Differences.Count} 处差异";
+    public static string SettingsTitle(KumiryoPreview preview) => preview.NeedsAdministrator ? "所选模板字段尚待管理员核验" :
+        preview.Blocks.Count > 0 ? "模板字段预检未完成" : preview.Differences.Count == 0
+            ? "模板声明字段与持久设置一致" : $"模板声明字段有 {preview.Differences.Count} 处差异";
 
-    public const string SettingsBoundary = "按所选模板的保留策略比较。一致不代表曾执行应用，也不代表运行核心已经核验。";
+    public const string SettingsBoundary = "按所选模板声明的字段及保留策略比较。未由模板管理的目标字段会保留；对象按字段合并，数组按整表替换，保留策略明确跳过的数组不计入差异。结果一致不代表曾执行应用，也不代表运行核心已经核验。";
 
     public static IReadOnlyList<KumiryoCheck> OrderChecks(IEnumerable<KumiryoCheck> checks) =>
         checks.OrderBy(check => check.State == "失败" || check.State == "不一致" ? 0 : check.State == "通过" ? 2 : 1).ToList();

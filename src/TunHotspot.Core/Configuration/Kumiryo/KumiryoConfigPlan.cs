@@ -35,6 +35,8 @@ public sealed class KumiryoPreview
     public List<KumiryoCheck> Checks { get; set; } = [];
     public List<string> Blocks { get; set; } = [];
     public int Rules { get; set; }
+    public int? UnmanagedTargetFieldCount { get; set; }
+    public int? PolicyPreservedArrayCount { get; set; }
     public bool NeedsAdministrator { get; set; }
     public bool CanApply => Blocks.Count == 0 && !NeedsAdministrator;
 }
@@ -214,16 +216,67 @@ public static class KumiryoConfigPlan
     public static List<KumiryoDifference> Differences(JsonObject config, KumiryoTemplate template)
     {
         Validate(template); var list = new List<KumiryoDifference>();
-        foreach (var module in Modules) Diff(config[module.Key], DesiredModule(config, template, module.Key), "/" + module.Key, list);
+        foreach (var module in Modules)
+        {
+            string path = "/" + module.Key;
+            var desired = DesiredModule(config, template, module.Key);
+            if (!config.ContainsKey(module.Key)) list.Add(new(path, "未设置", DescribePresent(desired)));
+            else if (config[module.Key] is null && desired is not null) list.Add(new(path, "显式空值", Describe(desired)));
+            else if (config[module.Key] is not null && desired is null) list.Add(new(path, Describe(config[module.Key]), "显式空值"));
+            else Diff(config[module.Key], desired, path, list);
+        }
         return list;
+    }
+    public static int UnmanagedTargetFieldCount(JsonObject config, KumiryoTemplate template)
+    {
+        Validate(template);
+        return Modules.Sum(module => CountUnmanagedTargetFields(config[module.Key], template.Settings[module.Key]));
+    }
+    private static int CountUnmanagedTargetFields(JsonNode? target, JsonNode? desired)
+    {
+        if (target is not JsonObject targetObject || desired is not JsonObject desiredObject) return 0;
+        int count = 0;
+        foreach (var (key, value) in targetObject)
+            count += desiredObject.ContainsKey(key)
+                ? CountUnmanagedTargetFields(value, desiredObject[key])
+                : CountValueFields(value);
+        return count;
+    }
+    private static int CountValueFields(JsonNode? value) => value is JsonObject obj
+        ? obj.Count == 0 ? 1 : obj.Sum(pair => CountValueFields(pair.Value))
+        : 1;
+    public static int PolicyPreservedArrayCount(JsonObject config, KumiryoTemplate template)
+    {
+        int count = template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } ? 1 : 0;
+        if (template.PreserveDnsSelection && config["patchClashConfig"]?["dns"] is JsonObject dns)
+            count += DnsSelectionKeys.Count(key => dns[key] is JsonArray { Count: > 0 });
+        return count;
     }
     private static void Diff(JsonNode? old, JsonNode? next, string path, List<KumiryoDifference> output)
     {
         if (old is JsonObject a && next is JsonObject b)
         {
-            foreach (var (key, value) in b) Diff(a[key], value, path + "/" + Escape(key), output);
+            foreach (var (key, value) in b)
+            {
+                string child = path + "/" + Escape(key);
+                if (!a.ContainsKey(key))
+                {
+                    output.Add(new(child, "未设置", DescribePresent(value)));
+                    continue;
+                }
+                var existing = a[key];
+                if (existing is null && value is not null) output.Add(new(child, "显式空值", Describe(value)));
+                else if (existing is not null && value is null) output.Add(new(child, Describe(existing), "显式空值"));
+                else Diff(existing, value, child, output);
+            }
         }
-        else if (!JsonNode.DeepEquals(old, next)) output.Add(new(path, Describe(old), Describe(next)));
+        else if (!JsonNode.DeepEquals(old, next))
+        {
+            string after = old is JsonArray beforeArray && next is JsonArray afterArray && beforeArray.Count == afterArray.Count
+                ? $"列表（{afterArray.Count} 项；元素内容不同）"
+                : Describe(next);
+            output.Add(new(path, Describe(old), after));
+        }
     }
     public static JsonObject Merge(JsonObject preferences, KumiryoTemplate template)
     {
@@ -272,8 +325,7 @@ public static class KumiryoConfigPlan
         {
             string module = Parts(delta.Path)[0];
             var desired = new JsonObject { [module] = DesiredModule(original, template, module)?.DeepClone() };
-            var wanted = At(desired, delta.Path);
-            if (!JsonNode.DeepEquals(At(config, delta.Path), wanted)) throw new InvalidOperationException("设置已在注入后发生其他变化，已停止恢复，避免覆盖。");
+            if (!SameAt(config, desired, delta.Path)) throw new InvalidOperationException("设置已在注入后发生其他变化，已停止恢复，避免覆盖。");
         }
         foreach (var delta in Differences(original, template)) SetAt(config, delta.Path, At(original, delta.Path), Exists(original, delta.Path));
         copy["flutter.config"] = config.ToJsonString(); return copy;
@@ -303,6 +355,7 @@ public static class KumiryoConfigPlan
         else if (!JsonNode.DeepEquals(before, after)) output.Add(path);
     }
     private static string Escape(string key) => key.Replace("~", "~0").Replace("/", "~1");
+    private static string DescribePresent(JsonNode? node) => node is null ? "显式空值" : Describe(node);
     private static string[] Parts(string pointer) => pointer.Split('/').Skip(1).Select(x => x.Replace("~1", "/").Replace("~0", "~")).ToArray();
     private static JsonNode? At(JsonObject root, string pointer)
     {

@@ -255,7 +255,9 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             var config = (JsonObject)_template.Settings.DeepClone();
             if (_qaScenario == "differences") config["patchClashConfig"]!["tun"]!["enable"] = false;
             _preview = new() { Target = _target, Rules = 95, Checks = KumiryoConfiguration.VerifyModules(config, _template),
-                Differences = KumiryoConfigPlan.Differences(config, _template) };
+                Differences = KumiryoConfigPlan.Differences(config, _template),
+                UnmanagedTargetFieldCount = KumiryoConfigPlan.UnmanagedTargetFieldCount(config, _template),
+                PolicyPreservedArrayCount = KumiryoConfigPlan.PolicyPreservedArrayCount(config, _template) };
             ConfigureQaStatus();
             ShowTemplateStatus();
         }
@@ -266,7 +268,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         ExecutablePath.Text = _target?.Executable ?? ""; PreferencesPath.Text = _target?.Preferences ?? "";
         BlockingReasons.Text = string.Join("\n", _preview.Blocks.Select(x => "• " + x));
         StatusTitle.Text = KumiryoTemplateStatus.SettingsTitle(_preview);
-        StatusDetail.Text = KumiryoTemplateStatus.SettingsBoundary;
+        StatusDetail.Text = PreviewCoverageDetail(_preview);
         ShowChecks(_preview.Checks);
         DifferenceItems.ItemsSource = _preview.Differences.Take(200).Select(x => $"{x.Path}\n{x.Before} → {x.After}").ToList();
         UpdateButtons();
@@ -276,8 +278,8 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         await Check(); if (_qa || _target is null || _preview?.CanApply != true) return;
         var runtime = await Task.Run(() => new KumiryoClient().Runtime(_target, _template));
         ShowChecks(_preview.Checks.Concat(runtime));
-        StatusTitle.Text = _preview.Differences.Count == 0 ? "持久设置完整，运行状态见下方明细" : "配置仍有差异";
-        StatusDetail.Text = "本次只读核验，没有退出客户端、写入设置或切换网络。";
+        StatusTitle.Text = _preview.Differences.Count == 0 ? "模板声明字段已通过；运行状态见下方明细" : "模板声明字段仍有差异";
+        StatusDetail.Text = PreviewCoverageDetail(_preview) + " 本次只读核验，没有退出客户端、写入设置或切换网络。";
     }
     private async Task Apply()
     {
@@ -402,8 +404,26 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private void ShowChecks(IEnumerable<KumiryoCheck> checks)
     {
         var ordered = KumiryoTemplateStatus.OrderChecks(checks);
-        CheckSummary.Text = $"{ordered.Count(x => x.State == "通过")} 项通过 · {ordered.Count(x => x.State != "通过")} 项待处理（优先显示）";
+        var moduleNames = KumiryoConfigPlan.Modules.Select(module => module.Name).ToHashSet(StringComparer.Ordinal);
+        var moduleChecks = ordered.Where(check => moduleNames.Contains(check.Name)).ToList();
+        int additionalChecks = ordered.Count - moduleChecks.Count;
+        CheckSummary.Text = $"{moduleChecks.Count(x => x.State == "通过")} / {moduleChecks.Count} 个模板模块通过 · {moduleChecks.Count(x => x.State != "通过")} 个待处理（优先显示）" +
+            (additionalChecks == 0 ? "" : $" · 另有 {additionalChecks} 项范围或版本核对");
         CheckItems.ItemsSource = ordered.Select(x => new Row($"{x.Name} · {x.State}", x.Detail)).ToList();
+    }
+    private static string PreviewCoverageDetail(KumiryoPreview preview)
+    {
+        var details = new List<string>
+        {
+            KumiryoTemplateStatus.SettingsBoundary,
+            "只比较模板明确提供的字段；模板未管理的本机字段与模块外设置会保留，数组按整表比较。"
+        };
+        details.Add(preview.UnmanagedTargetFieldCount is int unmanaged
+            ? unmanaged == 0 ? "没有发现模板未管理的九模块本机字段。" : $"另有 {unmanaged} 个模板未管理的九模块本机字段，会按对象合并保留。"
+            : "模板未管理字段计数尚未完成。");
+        if (preview.PolicyPreservedArrayCount is int preserved)
+            details.Add(preserved == 0 ? "没有本机数组被保留策略跳过。" : $"{preserved} 个本机数组按所选模板的保留策略保留，不计入差异。");
+        return string.Join(" ", details);
     }
     private void ShowTemplateStatus()
     {
