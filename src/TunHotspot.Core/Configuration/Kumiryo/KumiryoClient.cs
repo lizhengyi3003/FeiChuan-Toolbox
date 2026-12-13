@@ -173,7 +173,7 @@ public sealed class KumiryoClient : IKumiryoClient, IDisposable
             checks.Add(new($"{port.Protocol} {port.Port}", own ? "通过" : owners.Count > 0 ? "未通过" : "待核对", own ? "监听进程属于 Kumiryo 内核。" : owners.Count > 0 ? "监听被其他进程占用。" : "尚未发现内核监听。"));
         }
         checks.Add(new("内核逐字段读回", "待核对", "当前客户端未提供已验证的完整设置读取接口；不能仅凭文件一致声明全部内核设置已经生效。"));
-        checks.Add(new("系统集成", "待核对", "已迁移应用设置；开机启动登记、系统代理及 DNS 的系统副作用需结合客户端连接状态核对。"));
+        checks.Add(new("系统集成", "待核对", "开机启动登记、系统代理及 DNS 需结合连接状态另行核对。"));
         return checks;
     }
     internal static List<(string Protocol, int Port)> DesiredPorts(KumiryoTemplate template)

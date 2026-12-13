@@ -22,6 +22,12 @@ if(args.Length==2&&args[0]=="--verify-database"){_=new ToolboxStore(args[1],true
 int passed=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);passed++;Console.WriteLine("PASS "+message);}
 void Rejected(Action action,string message){try{action();}catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){Check(true,message);return;}throw new Exception("未拒绝："+message);}
+if (args is ["--kumiryo-review"])
+{
+    await KumiryoConfigTests.RunReviewChecks(Check);
+    Console.WriteLine($"PASS {passed} configuration review checks");
+    return;
+}
 if(args is ["--kumiryo-template-catalog"])
 {
  var catalogRoot=Path.Combine(Path.GetTempPath(),"TunHotspot-template-catalog-tests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(catalogRoot);
@@ -172,6 +178,7 @@ try
  var savedIncident=File.ReadAllText(incident.LogPath);Check(incident.Id.Length==12&&incident.ReadRetryAllowed&&!savedIncident.Contains("private-pass")&&!savedIncident.Contains("private-token")&&!savedIncident.Contains("cli-secret")&&diagnostics.Recent().Count==1,"独立诊断包含错误编号及重试边界并过滤常见凭据");
  var deniedRoot=Path.Combine(root,"blocked-diagnostics");Directory.CreateDirectory(deniedRoot);File.WriteAllText(Path.Combine(deniedRoot,"diagnostics"),"not a directory");var fallbackIncident=new DiagnosticLog(deniedRoot).Record("日志兜底测试",new IOException("QA"));
  Check(fallbackIncident.LogPath.Length>0&&fallbackIncident.StorageWarning.Length>0,"主诊断目录不可写时使用独立的备用日志目录");
+ await KumiryoConfigTests.RunReviewChecks(Check);
  await KumiryoConfigTests.Run(root,Check);
  await KumiryoTemplateStatusTests.Run(root,Check);
  StartupEntry Entry(bool? enabled=true)=>new(){Id=new string('a',64),Provider="run",Category="普通登录启动",Name="QA fixture",Enabled=enabled,Mode="登录",Command="test.exe --token \"private-value\"",Configuration=new(){{"enabled",enabled?.ToString()??"unknown"}}};

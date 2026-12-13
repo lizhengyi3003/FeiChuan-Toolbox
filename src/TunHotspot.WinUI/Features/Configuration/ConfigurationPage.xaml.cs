@@ -95,7 +95,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             {
                 try { await DetectClientAndTemplate(); }
                 catch (OperationCanceledException) when (_disposed) { return; }
-                catch (Exception ex) { Tell("本机检测未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Warning); }
+                catch (Exception ex) { if (_disposed) return; Tell("本机检测未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Warning); }
             }
             await Check();
             if (_disposed) return;
@@ -126,14 +126,17 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task DetectClientAndTemplate()
     {
         CancellationToken cancellationToken = _lifetimeStop.Token;
-        _target = await Task.Run(KumiryoConfiguration.Discover, cancellationToken);
-        var savedTemplate = await Task.Run(() => KumiryoConfiguration.SavedTemplate(_target.Version), cancellationToken);
-        SetTemplate(savedTemplate ?? KumiryoConfigPlan.Embedded(_target.Version));
+        var target = await KumiryoTemplateStatus.ReadForPageAsync(KumiryoConfiguration.Discover, cancellationToken);
+        if (_disposed) return;
+        _target = target;
+        var savedTemplate = await KumiryoTemplateStatus.ReadForPageAsync(() => KumiryoConfiguration.SavedTemplate(target.Version), cancellationToken);
+        if (_disposed) return;
+        SetTemplate(savedTemplate ?? KumiryoConfigPlan.Embedded(target.Version));
         _selection = new(savedTemplate is null ? KumiryoTemplateOrigin.Bundled : KumiryoTemplateOrigin.Local, _template.SourceVersion);
         try
         {
             var result = await ResolveOnline();
-            if (savedTemplate is null) SelectOfficial(result);
+            if (!_disposed && savedTemplate is null) SelectOfficial(result);
         }
         catch (Exception error) when (error is IOException or HttpRequestException or CryptographicException or JsonException or UnauthorizedAccessException)
         {
@@ -156,15 +159,18 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task CheckOnline()
     {
         if (_qa) return;
-        _target ??= await Task.Run(KumiryoConfiguration.Discover);
+        _target ??= await KumiryoTemplateStatus.ReadForPageAsync(KumiryoConfiguration.Discover, _lifetimeStop.Token);
+        if (_disposed) return;
         _ = await ResolveOnline();
         ShowTemplateStatus();
     }
     private async Task UseOfficialTemplate()
     {
         if (_qa) return;
-        _target ??= await Task.Run(KumiryoConfiguration.Discover);
+        _target ??= await KumiryoTemplateStatus.ReadForPageAsync(KumiryoConfiguration.Discover, _lifetimeStop.Token);
+        if (_disposed) return;
         var result = await ResolveOnline();
+        if (_disposed) return;
         var details = new StackPanel { Spacing = 8 };
         details.Children.Add(new TextBlock
         {
@@ -247,7 +253,6 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     {
         if (_busy || _disposed) return;
         ShowTemplateStatus();
-        if (TemplateJsonExpander.IsExpanded) RefreshTemplateJson();
         if (_qa)
         {
             _target = new() { Executable = @"C:\Apps\Kumiryo\kumiryo.exe", Preferences = @"C:\Users\Example\AppData\Roaming\com.kumiryo\Kumiryo\shared_preferences.json", Version = "0.2.6" };
@@ -261,8 +266,17 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             ConfigureQaStatus();
             ShowTemplateStatus();
         }
-        else _preview = await Task.Run(() => { _target ??= KumiryoConfiguration.Discover(); return KumiryoConfiguration.Preview(_target, _template); }, _lifetimeStop.Token);
-        if (_disposed) return;
+        else
+        {
+            var target = _target;
+            var template = _template;
+            var preview = await KumiryoTemplateStatus.ReadForPageAsync(
+                () => KumiryoConfiguration.Preview(target ?? KumiryoConfiguration.Discover(), template), _lifetimeStop.Token);
+            if (_disposed) return;
+            _target = preview.Target;
+            _preview = preview;
+        }
+        if (TemplateJsonExpander.IsExpanded) RefreshTemplateJson();
         _install.Visibility = !_qa && _target is not null && KumiryoInstaller.ShouldOffer(_target)
             ? Visibility.Visible : Visibility.Collapsed;
         ExecutablePath.Text = _target?.Executable ?? ""; PreferencesPath.Text = _target?.Preferences ?? "";
@@ -275,27 +289,34 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     }
     private async Task Verify()
     {
-        await Check(); if (_qa || _target is null || _preview?.CanApply != true) return;
-        var runtime = await Task.Run(() => new KumiryoClient().Runtime(_target, _template));
+        await Check(); if (_disposed || _qa || _target is null || _preview?.CanApply != true) return;
+        var runtime = await KumiryoTemplateStatus.ReadForPageAsync(() =>
+        {
+            using var client = new KumiryoClient();
+            return client.Runtime(_target, _template);
+        }, _lifetimeStop.Token);
+        if (_disposed) return;
         ShowChecks(_preview.Checks.Concat(runtime));
-        StatusTitle.Text = _preview.Differences.Count == 0 ? "模板声明字段已通过；运行状态见下方明细" : "模板声明字段仍有差异";
+        StatusTitle.Text = KumiryoTemplateStatus.SettingsTitle(_preview) + " · " + KumiryoTemplateStatus.RuntimeSummary(runtime);
         StatusDetail.Text = PreviewCoverageDetail(_preview) + " 本次只读核验，没有退出客户端、写入设置或切换网络。";
     }
     private async Task Apply()
     {
         if (_qa || _busy) return; await Check();
+        if (_disposed) return;
         if (_preview is { NeedsAdministrator: true } && UseAdministrator.IsChecked == true) await AdministratorCheck();
-        if (_preview is not { CanApply: true }) return;
+        if (_disposed || _preview is not { CanApply: true }) return;
         bool same = _preview.Differences.Count == 0;
         var content = new StackPanel { Spacing = 12 };
-        content.Children.Add(new TextBlock { Text = $"将完整迁移 9 个设置模块、{_preview.Rules} 条规则，处理 {_preview.Differences.Count} 处差异。", TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = $"仅按所选模板声明字段更新，处理 {_preview.Differences.Count} 处差异，目标规则共 {_preview.Rules} 条。{KumiryoTemplateStatus.Coverage(_preview.UnmanagedTargetFieldCount, _preview.PolicyPreservedArrayCount)}", TextWrapping = TextWrapping.Wrap });
         string rulePolicy = _template.PreserveExistingRules ? "目标电脑已有自定义规则时保留原规则列表。" : "自定义规则按预览替换。";
-        string dnsPolicy = _template.PreserveDnsSelection ? "保留目标已有的 DNS 服务器选择，包括 Kumiryo 保存的一键优选结果。" : "";
+        string dnsPolicy = _template.PreserveDnsSelection ? "保留本机非空的默认、常规和代理服务器 DNS 选择列表。" : "";
         content.Children.Add(new TextBlock { Text = $"目标设置按预览更新。{rulePolicy}{dnsPolicy}账号、登录凭据、订阅及当前订阅选择保留。", TextWrapping = TextWrapping.Wrap });
         content.Children.Add(new TextBlock { Text = "执行时会自动退出并重新打开 Kumiryo，代理可能短暂中断。先建立当前用户加密备份，失败尝试恢复；后续设置冲突会停止恢复并保留记录。", TextWrapping = TextWrapping.Wrap });
         var uiFallback = UiStopFallbackOption(); content.Children.Add(uiFallback);
-        var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = same ? "设置已一致，可核验或重新加载" : "确认 Kumiryo 配置变更", PrimaryButtonText = same ? "备份后重新加载" : "确认并执行", SecondaryButtonText = same ? "仅核验" : "", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close, Content = content };
+        var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = same ? "所选模板声明字段已一致，可核验或重新加载" : "确认 Kumiryo 配置变更", PrimaryButtonText = same ? "备份后重新加载" : "确认并执行", SecondaryButtonText = same ? "仅核验" : "", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close, Content = content };
         var choice = await dialog.ShowAsync();
+        if (_disposed) return;
         if (choice == ContentDialogResult.Secondary) { await Verify(); return; }
         if (choice != ContentDialogResult.Primary) return;
         await Launch(KumiryoConfiguration.Create(_preview, _template, allowUiStopFallback: uiFallback.IsChecked == true), false);
@@ -310,16 +331,17 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             foreach (string value in new[] { "--kumiryo-preview", id, "--owner", Contract.Sid }) start.ArgumentList.Add(value);
             using var process = await Task.Run(() => Process.Start(start)) ?? throw new IOException("管理员核验未启动。");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60)); await process.WaitForExitAsync(timeout.Token);
+            if (_disposed) return;
             if (process.ExitCode == 43) throw new InvalidOperationException("管理员授权必须使用发起操作的同一 Windows 账户，未读取其他账户配置。");
             if (process.ExitCode != 0) throw new InvalidOperationException("管理员核验未完成，未执行配置修改。请核对标准配置目录及客户端安装。");
             _preview = KumiryoConfiguration.ReadAdministratorPreview(id);
             ShowChecks(_preview.Checks); BlockingReasons.Text = string.Join("\n", _preview.Blocks);
             DifferenceItems.ItemsSource = _preview.Differences.Take(200).Select(x => $"{x.Path}\n{x.Before} → {x.After}").ToList();
             StatusTitle.Text = _preview.CanApply ? "管理员核验已完成" : "管理员核验发现待处理项";
-            StatusDetail.Text = $"{_preview.Differences.Count} 处差异；本次只读核验，没有退出客户端或写入设置。";
+            StatusDetail.Text = $"所选模板声明字段有 {_preview.Differences.Count} 处差异。{PreviewCoverageDetail(_preview)} 本次只读核验。";
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223) { Tell("管理员核验已取消", "Windows UAC 授权已取消，没有修改客户端配置。", InfoBarSeverity.Warning); }
-        finally { SetBusy(false); }
+        finally { if (!_disposed) SetBusy(false); }
     }
     private async Task Launch(string id, bool recover)
     {
@@ -343,8 +365,8 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             _worker = worker;
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
-        { if (!recover) KumiryoConfiguration.CancelUnstarted(id, true); SetBusy(false); RefreshHistory(id); Tell("管理员授权已取消", "尚未执行本次配置操作。", InfoBarSeverity.Warning); return; }
-        catch { if (!recover) KumiryoConfiguration.CancelUnstarted(id); SetBusy(false); RefreshHistory(id); throw; }
+        { if (!recover) KumiryoConfiguration.CancelUnstarted(id, true); if (_disposed) return; SetBusy(false); RefreshHistory(id); Tell("管理员授权已取消", "尚未执行本次配置操作。", InfoBarSeverity.Warning); return; }
+        catch { if (!recover) KumiryoConfiguration.CancelUnstarted(id); if (!_disposed) { SetBusy(false); RefreshHistory(id); } throw; }
         _job = id; RefreshHistory(id); SetBusy(true); _poll.Start();
         AppLog.Write("kumiryo-operation-started", new { id, recover, administrator });
     }
@@ -392,6 +414,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     }
     private void UpdateButtons()
     {
+        if (_disposed) return;
         foreach (var button in _actions) button.IsEnabled = !_busy && !_actionRunning && !_qa;
         _previewAction.IsEnabled = !_busy && !_actionRunning;
         _apply.IsEnabled = !_qa && !_busy && !_actionRunning && (_preview?.CanApply == true || _preview is { NeedsAdministrator: true } && UseAdministrator.IsChecked == true && _preview.Blocks.Count == 0);
@@ -404,27 +427,13 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private void ShowChecks(IEnumerable<KumiryoCheck> checks)
     {
         var ordered = KumiryoTemplateStatus.OrderChecks(checks);
-        var moduleNames = KumiryoConfigPlan.Modules.Select(module => module.Name).ToHashSet(StringComparer.Ordinal);
-        var moduleChecks = ordered.Where(check => moduleNames.Contains(check.Name)).ToList();
-        int additionalChecks = ordered.Count - moduleChecks.Count;
-        CheckSummary.Text = $"{moduleChecks.Count(x => x.State == "通过")} / {moduleChecks.Count} 个模板模块通过 · {moduleChecks.Count(x => x.State != "通过")} 个待处理（优先显示）" +
-            (additionalChecks == 0 ? "" : $" · 另有 {additionalChecks} 项范围或版本核对");
+        CheckSummary.Text = KumiryoTemplateStatus.CheckSummary(ordered);
         CheckItems.ItemsSource = ordered.Select(x => new Row($"{x.Name} · {x.State}", x.Detail)).ToList();
     }
-    private static string PreviewCoverageDetail(KumiryoPreview preview)
-    {
-        var details = new List<string>
-        {
-            KumiryoTemplateStatus.SettingsBoundary,
-            "只比较模板明确提供的字段；模板未管理的本机字段与模块外设置会保留，数组按整表比较。"
-        };
-        details.Add(preview.UnmanagedTargetFieldCount is int unmanaged
-            ? unmanaged == 0 ? "没有发现模板未管理的九模块本机字段。" : $"另有 {unmanaged} 个模板未管理的九模块本机字段，会按对象合并保留。"
-            : "模板未管理字段计数尚未完成。");
-        if (preview.PolicyPreservedArrayCount is int preserved)
-            details.Add(preserved == 0 ? "没有本机数组被保留策略跳过。" : $"{preserved} 个本机数组按所选模板的保留策略保留，不计入差异。");
-        return string.Join(" ", details);
-    }
+    private static string PreviewCoverageDetail(KumiryoPreview preview) =>
+        KumiryoTemplateStatus.SettingsBoundary + " " +
+        KumiryoTemplateStatus.Coverage(preview.UnmanagedTargetFieldCount, preview.PolicyPreservedArrayCount);
+
     private void ShowTemplateStatus()
     {
         if (_disposed) return;
@@ -467,10 +476,10 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         OperationHistory.ItemsSource = rows; OperationHistory.SelectedItem = rows.FirstOrDefault(x => x.Report.Id == previous) ?? rows.FirstOrDefault(); UpdateButtons();
     }
     private void History_SelectionChanged(object sender, SelectionChangedEventArgs args)
-    { if (OperationHistory.SelectedItem is HistoryRow row) ShowReport(row.Report); if (_loaded) UpdateButtons(); }
+    { if (_disposed) return; if (OperationHistory.SelectedItem is HistoryRow row) ShowReport(row.Report); if (_loaded) UpdateButtons(); }
     private void ShowReport(KumiryoReport report)
     {
-        HistorySummary.Text = $"{report.Summary}\n执行权限：{report.ExecutionPrivilege}；本次目标文件：{(report.FileComplete ? "已核验" : "未完成或已撤回")}；完整运行核验：{(report.RuntimeComplete ? "已确认" : "仍有待核对项")}；原设置恢复：{(report.Restored ? "已核验" : "未执行或未完成")}。\n初始原件备份：{(report.InitialBackupReady ? "已建立并校验" : "未完成或旧记录未区分")}；写入恢复备份：{(report.BackupReady ? "已建立并校验" : "尚未进入写入准备")}。\n客户端退出：{report.ClientExitMethod}；界面兜底已授权：{report.UiStopFallbackAllowed}；实际使用：{report.UiStopFallbackUsed}。";
+        HistorySummary.Text = $"{report.Summary}\n执行权限：{report.ExecutionPrivilege}；本次所选模板声明字段或恢复范围：{(report.FileComplete ? "已核验" : "未完成或已撤回")}；运行状态核验：{(report.RuntimeComplete ? "已确认" : "仍有待核对项")}；原设置恢复：{(report.Restored ? "已核验" : "未执行或未完成")}。\n初始原件备份：{(report.InitialBackupReady ? "已建立并校验" : "未完成或旧记录未区分")}；写入恢复备份：{(report.BackupReady ? "已建立并校验" : "尚未进入写入准备")}。\n客户端退出：{report.ClientExitMethod}；界面兜底已授权：{report.UiStopFallbackAllowed}；实际使用：{report.UiStopFallbackUsed}。";
         LogItems.ItemsSource = report.Events.Select(x => $"{x.Time.ToLocalTime():HH:mm:ss} · {x.Phase}\n{x.Detail}").ToList();
     }
     private async Task Restore()
@@ -480,7 +489,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         content.Children.Add(new TextBlock { Text = "会退出并重新打开 Kumiryo，只恢复该次修改涉及的字段。若这些字段之后又发生改动，会拒绝覆盖；本次恢复也会建立自己的加密备份。", TextWrapping = TextWrapping.Wrap });
         var uiFallback = UiStopFallbackOption(); content.Children.Add(uiFallback);
         var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "恢复所选操作的原设置", PrimaryButtonText = "核对后恢复", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close, Content = content };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary) await Launch(KumiryoConfiguration.CreateRestore(row.Report.Id, uiFallback.IsChecked == true), false);
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !_disposed) await Launch(KumiryoConfiguration.CreateRestore(row.Report.Id, uiFallback.IsChecked == true), false);
     }
     private static CheckBox UiStopFallbackOption()
     {
@@ -492,34 +501,37 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         if (_qa || OperationHistory.SelectedItem is not HistoryRow row) return;
         var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "处理未完成操作", PrimaryButtonText = "检查并恢复", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close,
             Content = new TextBlock { Text = "根据加密备份核对实际文件。写入前中断则保留原文件；已写入则仅恢复本次字段。发现后续改动会停止并保留资料。", TextWrapping = TextWrapping.Wrap } };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary) await Launch(row.Report.Id, true);
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !_disposed) await Launch(row.Report.Id, true);
     }
     private async Task CaptureTemplate()
     {
         if (_qa || _target is null) return;
-        SetTemplate(await Task.Run(() => KumiryoConfiguration.Capture(_target))); KumiryoConfiguration.SaveTemplate(_template);
+        var captured = await KumiryoTemplateStatus.ReadForPageAsync(() => KumiryoConfiguration.Capture(_target), _lifetimeStop.Token);
+        if (_disposed) return;
+        SetTemplate(captured); KumiryoConfiguration.SaveTemplate(_template);
         _selection = new(KumiryoTemplateOrigin.Local, _template.SourceVersion); await Check();
         Tell("本机模板已更新", "九个设置模块已保存，未导出账号、订阅或登录凭据。", InfoBarSeverity.Success);
     }
     private async Task ImportTemplate()
     {
         if (_qa) return; var picker = new FileOpenPicker(); picker.FileTypeFilter.Add(".json"); InitPicker(picker);
-        var file = await picker.PickSingleFileAsync(); if (file is null) return;
+        var file = await picker.PickSingleFileAsync(); if (_disposed || file is null) return;
         if (new FileInfo(file.Path).Length > 1024 * 1024) throw new InvalidDataException("模板过大。");
         var template = Contract.Decode<KumiryoTemplate>(await File.ReadAllTextAsync(file.Path)); KumiryoConfigPlan.Validate(template);
+        if (_disposed) return;
         KumiryoConfiguration.SaveTemplate(template); SetTemplate(template);
         _selection = new(KumiryoTemplateOrigin.Local, _template.SourceVersion); await Check();
     }
     private async Task ExportTemplate()
     {
-        if (_qa) return; var path = await SavePath("Kumiryo-完整设置"); if (path is null) return;
+        if (_qa) return; var path = await SavePath("Kumiryo-完整设置"); if (_disposed || path is null) return;
         await File.WriteAllTextAsync(path, JsonSerializer.Serialize(_template, new JsonSerializerOptions(Contract.Json) { WriteIndented = true }));
         Tell("模板已导出", "可带到另一台电脑，在本页导入。该模板不包含账号、登录凭据或订阅。", InfoBarSeverity.Success);
     }
     private async Task ExportLog()
     {
         if (_qa || OperationHistory.SelectedItem is not HistoryRow row) return;
-        var path = await SavePath("Kumiryo-操作日志-" + row.Report.Id[..8]); if (path is null) return;
+        var path = await SavePath("Kumiryo-操作日志-" + row.Report.Id[..8]); if (_disposed || path is null) return;
         await File.WriteAllTextAsync(path, JsonSerializer.Serialize(row.Report, new JsonSerializerOptions(Contract.Json) { WriteIndented = true }));
         Tell("脱敏日志已导出", "仅包含步骤、检查结论和本软件操作编号，不含配置原文、账号或订阅。", InfoBarSeverity.Success);
     }
@@ -530,25 +542,26 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private void InitPicker(object picker) => WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(_owner));
     private async void ChooseExe_Click(object sender, RoutedEventArgs e)
     {
-        try { var picker = new FileOpenPicker(); picker.FileTypeFilter.Add(".exe"); InitPicker(picker); var file = await picker.PickSingleFileAsync(); if (file is null) return; _target ??= KumiryoConfiguration.Discover(); _target.Executable = file.Path; _customTarget = true; await Check(); }
+        try { var picker = new FileOpenPicker(); picker.FileTypeFilter.Add(".exe"); InitPicker(picker); var file = await picker.PickSingleFileAsync(); if (_disposed || file is null) return; _target ??= KumiryoConfiguration.Discover(); _target.Executable = file.Path; _customTarget = true; await Check(); }
         catch (Exception ex) { Tell("无法选择程序", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Error); }
     }
     private async void ChoosePreferences_Click(object sender, RoutedEventArgs e)
     {
-        try { var picker = new FileOpenPicker(); picker.FileTypeFilter.Add(".json"); InitPicker(picker); var file = await picker.PickSingleFileAsync(); if (file is null) return; _target ??= KumiryoConfiguration.Discover(); _target.Preferences = file.Path; _customTarget = true; await Check(); }
+        try { var picker = new FileOpenPicker(); picker.FileTypeFilter.Add(".json"); InitPicker(picker); var file = await picker.PickSingleFileAsync(); if (_disposed || file is null) return; _target ??= KumiryoConfiguration.Discover(); _target.Preferences = file.Path; _customTarget = true; await Check(); }
         catch (Exception ex) { Tell("无法选择配置", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Error); }
     }
-    private void Tell(string title, string detail, InfoBarSeverity severity) { Notice.Title = title; Notice.Message = detail; Notice.Severity = severity; Notice.IsOpen = true; }
+    private void Tell(string title, string detail, InfoBarSeverity severity) { if (_disposed) return; Notice.Title = title; Notice.Message = detail; Notice.Severity = severity; Notice.IsOpen = true; }
     private void TemplateJsonExpander_Expanding(Expander sender, ExpanderExpandingEventArgs e) => RefreshTemplateJson();
     private void SetTemplate(KumiryoTemplate template)
     {
-        if (ReferenceEquals(_template, template)) return;
+        if (_disposed || ReferenceEquals(_template, template)) return;
         _template = template;
         _serializedTemplateJson = "";
         if (TemplateJson is not null) TemplateJson.Text = "";
     }
     private void RefreshTemplateJson()
     {
+        if (_disposed) return;
         if (_serializedTemplateJson.Length == 0)
             _serializedTemplateJson = _template.Settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         TemplateJson.Text = _serializedTemplateJson;

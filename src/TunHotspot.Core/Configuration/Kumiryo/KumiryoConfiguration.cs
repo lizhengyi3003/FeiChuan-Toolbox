@@ -102,7 +102,7 @@ public static class KumiryoConfiguration
         {
             var path = "/" + module.Key;
             int count = differences.Count(x => x.Path == path || x.Path.StartsWith(path + "/", StringComparison.Ordinal));
-            return new KumiryoCheck(module.Name, count == 0 ? "通过" : "待配置", count == 0 ? "持久设置与模板一致。" : $"有 {count} 处差异。");
+            return new KumiryoCheck(module.Name, count == 0 ? "通过" : "待配置", count == 0 ? "所选模板声明字段按保留策略核对一致。" : $"所选模板声明字段有 {count} 处差异。");
         }).ToList();
     }
     public static KumiryoTemplate Capture(KumiryoTarget target)

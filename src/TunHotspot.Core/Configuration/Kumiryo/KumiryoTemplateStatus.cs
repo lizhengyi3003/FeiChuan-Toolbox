@@ -63,6 +63,43 @@ public static class KumiryoTemplateStatus
 
     public const string SettingsBoundary = "按所选模板声明的字段及保留策略比较。未由模板管理的目标字段会保留；对象按字段合并，数组按整表替换，保留策略明确跳过的数组不计入差异。结果一致不代表曾执行应用，也不代表运行核心已经核验。";
 
+    public static string Coverage(int? unmanaged, int? preserved) =>
+        (unmanaged is int fields ? $"九个模块中有 {fields} 个本机字段未由模板管理。" : "未管理字段数待核对。") +
+        (preserved is int arrays ? $"另有 {arrays} 个本机数组按策略保留。" : "按策略保留的数组数待核对。");
+
+    public static string CheckSummary(IEnumerable<KumiryoCheck> checks)
+    {
+        var groups = checks.GroupBy(x => x.Name switch
+        {
+            "版本" or "账号、订阅与登录信息" or "权限" => "范围与版本",
+            "恢复后的持久设置" or "恢复文件读回" => "恢复核验",
+            "已有附加规则" => "规则保留",
+            _ when KumiryoConfigPlan.Modules.Any(m => m.Name == x.Name) => "所选模板声明字段",
+            _ => "运行核验"
+        });
+        return string.Join(" · ", groups.Select(group =>
+        {
+            int pending = group.Count(x => x.State is not ("通过" or "不适用"));
+            return group.Key == "所选模板声明字段"
+                ? $"{group.Key} {group.Count(x => x.State == "通过")} / {group.Count()} 个模块通过，{pending} 个待处理"
+                : $"{group.Key} {group.Count()} 项，{pending} 项待处理";
+        }));
+    }
+
+    public static string RuntimeSummary(IEnumerable<KumiryoCheck> checks)
+    {
+        int pending = checks.Count(x => x.State is not ("通过" or "不适用"));
+        return pending == 0 ? "运行核验无待处理项。" : $"运行核验有 {pending} 项待处理。";
+    }
+
+    // Cancellation of Task.Run cannot stop a synchronous read already in progress.
+    public static async Task<T> ReadForPageAsync<T>(Func<T> read, CancellationToken lifetime)
+    {
+        var value = await Task.Run(read, lifetime);
+        lifetime.ThrowIfCancellationRequested();
+        return value;
+    }
+
     public static IReadOnlyList<KumiryoCheck> OrderChecks(IEnumerable<KumiryoCheck> checks) =>
-        checks.OrderBy(check => check.State == "失败" || check.State == "不一致" ? 0 : check.State == "通过" ? 2 : 1).ToList();
+        checks.OrderBy(check => check.State is "失败" or "不一致" or "未通过" ? 0 : check.State == "通过" ? 2 : 1).ToList();
 }

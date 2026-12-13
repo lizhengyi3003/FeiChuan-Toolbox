@@ -61,6 +61,7 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
             validate(op.Target);
             if (op.Kind == "apply" && op.Target.Version != op.Template.SourceVersion)
                 throw new InvalidOperationException("客户端版本在预览后变化，请使用匹配模板重新预览。");
+            if (op.Kind == "apply") KumiryoConfigPlan.Validate(op.Template);
             report.WorkerPid = Environment.ProcessId; report.WorkerStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
             report.ExecutionPrivilege = Contract.Privilege;
             report.UiStopFallbackAllowed = op.AllowUiStopFallback;
@@ -130,11 +131,20 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
                 var settings = KumiryoConfigPlan.Settings(after);
                 foreach (var module in KumiryoConfigPlan.Modules) runtimeTemplate.Settings[module.Key] = settings[module.Key]?.DeepClone();
             }
-            report.Checks.AddRange(client.Runtime(op.Target, runtimeTemplate));
+            var runtimeChecks = client.Runtime(op.Target, runtimeTemplate);
+            report.Checks.AddRange(runtimeChecks);
             if (report.Checks.Any(x => x.State == "未通过")) throw new IOException("运行核验发现冲突或失败，已进入恢复流程。");
             report.RuntimeComplete = report.Checks.All(x => x.State is "通过" or "不适用");
             report.Success = true; report.Finished = true;
-            report.Summary = op.Kind == "restore" ? "备份设置已恢复并重新打开客户端。" : report.RuntimeComplete ? "九个设置模块已完整写入，运行检查通过。" : "九个设置模块已完整写入；部分运行检查仍待核对，请查看明细。";
+            string scope = "已恢复原操作涉及的字段，并核对备份。";
+            if (op.Kind == "apply")
+            {
+                var original = KumiryoConfigPlan.Settings(before);
+                scope = "所选模板声明字段已按保留策略核对。" + KumiryoTemplateStatus.Coverage(
+                    KumiryoConfigPlan.UnmanagedTargetFieldCount(original, op.Template),
+                    KumiryoConfigPlan.PolicyPreservedArrayCount(original, op.Template));
+            }
+            report.Summary = scope + KumiryoTemplateStatus.RuntimeSummary(runtimeChecks);
             if (op.Kind == "restore" && KumiryoConfiguration.ReadReport(op.RestoreId) is KumiryoReport originalReport)
             {
                 originalReport.Restored = true; originalReport.FileComplete = originalReport.RuntimeComplete = false;
@@ -202,7 +212,7 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
         if (report.ClientWasRunning) await client.Start(op.Target);
         report.Restored = true; report.FileComplete = report.RuntimeComplete = false;
         report.Checks = [new("恢复文件读回", "通过", "本次涉及字段已恢复，不再声明符合注入目标。")];
-        report.Summary += " 已恢复本次修改前的设置。";
+        report.Summary += " 已恢复本次修改涉及的字段。";
         report.Events.Add(new(DateTimeOffset.UtcNow, "原设置已恢复", "加密备份已应用并通过文件读回检查。")); KumiryoConfiguration.Save(report);
     }
     private static bool ManagedEqual(JsonObject left, JsonObject right)

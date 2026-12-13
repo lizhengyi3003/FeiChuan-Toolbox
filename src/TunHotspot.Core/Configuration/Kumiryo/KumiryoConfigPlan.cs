@@ -162,6 +162,9 @@ public static class KumiryoConfigPlan
             bool valid = m.Key == "overrideDns" ? node is JsonValue value && value.TryGetValue<bool>(out _) : m.Key == "globalAddedRules" ? node is JsonArray : node is JsonObject;
             if (!valid) throw new InvalidDataException("模板模块类型不正确：" + m.Name);
         }
+        if (template.PreserveDnsSelection && template.Settings["patchClashConfig"] is JsonObject patch &&
+            patch.TryGetPropertyValue("dns", out var dns) && dns is not JsonObject)
+            throw new InvalidDataException("保留 DNS 选择时，模板中的 dns 必须是对象或省略，不能清空。");
         if (template.Settings["globalAddedRules"] is JsonArray rules)
         {
             if (rules.Count > 5000) throw new InvalidDataException("规则数量超出上限。");
@@ -247,10 +250,19 @@ public static class KumiryoConfigPlan
         : 1;
     public static int PolicyPreservedArrayCount(JsonObject config, KumiryoTemplate template)
     {
-        int count = template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } ? 1 : 0;
-        if (template.PreserveDnsSelection && config["patchClashConfig"]?["dns"] is JsonObject dns)
-            count += DnsSelectionKeys.Count(key => dns[key] is JsonArray { Count: > 0 });
-        return count;
+        Validate(template);
+        int rules = template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } ? 1 : 0;
+        return rules + PreservedDnsSelections(config, template).Count();
+    }
+    private static IEnumerable<(string Key, JsonArray Addresses)> PreservedDnsSelections(JsonObject config, KumiryoTemplate template)
+    {
+        // Omitted fields already survive object merging and count only as unmanaged fields.
+        if (!template.PreserveDnsSelection || config["patchClashConfig"] is not JsonObject patch ||
+            patch["dns"] is not JsonObject current || template.Settings["patchClashConfig"]?["dns"] is not JsonObject proposed)
+            yield break;
+        foreach (string key in DnsSelectionKeys)
+            if (proposed.ContainsKey(key) && current[key] is JsonArray { Count: > 0 } addresses)
+                yield return (key, addresses);
     }
     private static void Diff(JsonNode? old, JsonNode? next, string path, List<KumiryoDifference> output)
     {
@@ -280,6 +292,7 @@ public static class KumiryoConfigPlan
     }
     public static JsonObject Merge(JsonObject preferences, KumiryoTemplate template)
     {
+        Validate(template);
         var copy = (JsonObject)preferences.DeepClone(); var config = Settings(copy);
         foreach (var module in Modules) config[module.Key] = MergeNode(config[module.Key], DesiredModule(config, template, module.Key));
         copy["flutter.config"] = config.ToJsonString(); return copy;
@@ -289,16 +302,14 @@ public static class KumiryoConfigPlan
         if (key == "globalAddedRules" && template.PreserveExistingRules && config[key] is JsonArray { Count: > 0 })
             return config[key];
         var desired = template.Settings[key];
-        if (key != "patchClashConfig" || !template.PreserveDnsSelection ||
-            config[key] is not JsonObject currentPatch || currentPatch["dns"] is not JsonObject currentDns ||
-            desired is not JsonObject patch || patch["dns"] is not JsonObject)
-            return desired;
-        var copy = (JsonObject)patch.DeepClone();
-        var dns = (JsonObject)copy["dns"]!;
-        foreach (string name in DnsSelectionKeys)
-            if (currentDns[name] is JsonArray { Count: > 0 } addresses)
-                dns[name] = addresses.DeepClone();
-        return copy;
+        if (key != "patchClashConfig" || !template.PreserveDnsSelection) return desired;
+        JsonObject? copy = null;
+        foreach (var (name, addresses) in PreservedDnsSelections(config, template))
+        {
+            copy ??= (JsonObject)desired!.DeepClone();
+            copy["dns"]![name] = addresses.DeepClone();
+        }
+        return copy ?? desired;
     }
     private static JsonNode? MergeNode(JsonNode? old, JsonNode? next)
     {

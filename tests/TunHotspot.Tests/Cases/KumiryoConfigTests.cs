@@ -7,6 +7,75 @@ using TunHotspot.Core;
 
 internal static class KumiryoConfigTests
 {
+    public static async Task RunReviewChecks(Action<bool, string> check)
+    {
+        var template = KumiryoConfigPlan.Embedded("0.2.6");
+        var before = Fixture(template);
+        var config = KumiryoConfigPlan.Settings(before);
+        var local = config["patchClashConfig"]!["dns"]!.AsObject();
+        foreach (var key in KumiryoConfigPlan.DnsSelectionKeys) local[key] = new JsonArray("192.0.2.53");
+        before["flutter.config"] = config.ToJsonString();
+        var patch = template.Settings["patchClashConfig"]!.AsObject();
+        patch["dns"] = null;
+        Reject(() => KumiryoConfigPlan.Differences(config, template), check, "开启保留时预览拒绝显式空 DNS");
+        Reject(() => KumiryoConfigPlan.PolicyPreservedArrayCount(config, template), check, "无效 DNS 不显示虚假保留数");
+        Reject(() => KumiryoConfigPlan.Merge(before, template), check, "实际合并拒绝显式空 DNS");
+        patch["dns"] = new JsonArray();
+        Reject(() => KumiryoConfigPlan.Merge(before, template), check, "保留时不接受数组替代 DNS 对象");
+        patch.Remove("dns");
+        JsonNode? MergedDns() => KumiryoConfigPlan.Settings(KumiryoConfigPlan.Merge(before, template))["patchClashConfig"]!["dns"];
+        check(KumiryoConfigPlan.PolicyPreservedArrayCount(config, template) == 0 &&
+            JsonNode.DeepEquals(local, MergedDns()), "模板缺少 DNS 时按未管理字段保留，不重复计数");
+        var proposed = new JsonObject();
+        patch["dns"] = proposed;
+        foreach (var key in KumiryoConfigPlan.DnsSelectionKeys) proposed[key] = new JsonArray();
+        check(KumiryoConfigPlan.PolicyPreservedArrayCount(config, template) == 3 &&
+            JsonNode.DeepEquals(local, MergedDns()) && !KumiryoConfigPlan.Differences(config, template)
+                .Any(x => x.Path.StartsWith("/patchClashConfig/dns/")), "模板空列表不覆盖三组非空本机选择");
+        local["nameserver"] = new JsonArray();
+        proposed["nameserver"] = new JsonArray("192.0.2.54");
+        before["flutter.config"] = config.ToJsonString();
+        check(KumiryoConfigPlan.PolicyPreservedArrayCount(config, template) == 2 &&
+            JsonNode.DeepEquals(MergedDns()!["nameserver"], proposed["nameserver"]) &&
+            KumiryoConfigPlan.Differences(config, template).Any(x => x.Path == "/patchClashConfig/dns/nameserver"),
+            "本机空列表按预览写入，不计为保留");
+        proposed["newOptional"] = null;
+        var applied = KumiryoConfigPlan.Merge(before, template);
+        check(JsonNode.DeepEquals(before, KumiryoConfigPlan.RestoreBetween(before, before, applied)), "生产恢复入口接受原状");
+        var partial = (JsonObject)applied.DeepClone();
+        var partialConfig = KumiryoConfigPlan.Settings(partial);
+        partialConfig["patchClashConfig"]!["dns"]!.AsObject().Remove("newOptional");
+        partial["flutter.config"] = partialConfig.ToJsonString();
+        Reject(() => KumiryoConfigPlan.RestoreBetween(partial, before, applied), check, "生产恢复拒绝部分回退后的缺键与 null 冲突");
+        var current = (JsonObject)applied.DeepClone();
+        current["other.plugin"] = "updated";
+        var restored = KumiryoConfigPlan.RestoreBetween(current, before, applied);
+        check(JsonNode.DeepEquals(config, KumiryoConfigPlan.Settings(restored)) &&
+            KumiryoConfigPlan.ProtectedContentEqual(current, restored), "生产恢复还原变更和缺键并保留后续无关更新");
+        var checks = KumiryoConfiguration.VerifyModules(KumiryoConfigPlan.Settings(applied), template);
+        check(checks.Count == 9 && checks.All(x => x.Detail.Contains("所选模板声明字段")), "九模块明细限定所选模板声明字段");
+        checks.AddRange([new("版本", "通过", ""), new("客户端", "待核对", ""), new("内核逐字段读回", "待核对", ""),
+            new("TUN 网卡", "不适用", ""), new("恢复文件读回", "通过", "")]);
+        string summary = KumiryoTemplateStatus.CheckSummary(checks);
+        check(summary.Contains("运行核验 3 项，2 项待处理") && summary.Contains("范围与版本 1 项") &&
+            summary.Contains("恢复核验 1 项") && summary.Contains("9 / 9"), "运行、版本、恢复各自计数，不适用不算待处理");
+        using var lifetime = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var read = KumiryoTemplateStatus.ReadForPageAsync(() =>
+        {
+            started.SetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+            return "late";
+        }, lifetime.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        lifetime.Cancel();
+        lifetime.Dispose();
+        release.Set();
+        try { await read; throw new Exception("关闭后仍交付结果"); }
+        catch (OperationCanceledException) { check(true, "慢读取未结束时关闭页面并释放令牌源，丢弃迟到结果"); }
+    }
+
     public static async Task Run(string testRoot, Action<bool, string> check)
     {
         var template = KumiryoConfigPlan.Embedded("0.2.4");
