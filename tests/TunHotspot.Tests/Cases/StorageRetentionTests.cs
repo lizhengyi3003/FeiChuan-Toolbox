@@ -12,6 +12,7 @@ internal static class StorageRetentionTests
             CheckEvents(store, check);
             await CheckScheduling(store, check);
             CheckBackups(new ToolboxStore(Path.Combine(root.FullName, "upgrade")), check);
+            CheckDiagnostics(Path.Combine(root.FullName, "logs"), check);
         }
         finally { root.Delete(true); }
     }
@@ -131,6 +132,42 @@ internal static class StorageRetentionTests
             check(before.SequenceEqual(File.ReadAllBytes(third)) && !Directory.EnumerateFiles(store.Root, "*.partial*").Any() &&
                 Copies().Length == 2, "新副本校验失败，临时文件清除，最后恢复点内容逐字节不变");
         }
+    }
+
+    private static void CheckDiagnostics(string root, Action<bool, string> check)
+    {
+        var log = new DiagnosticLog(root);
+        Directory.CreateDirectory(log.Folder);
+        var incident = log.Record("模拟错误", new IOException("password=fixture-secret"));
+        string keep = Path.Combine(log.Folder, "20260101-010101-abcdef012345.json");
+        File.WriteAllText(keep, "{}");
+        var nested = Directory.CreateDirectory(Path.Combine(log.Folder, "nested"));
+        File.WriteAllText(Path.Combine(nested.FullName, "unchanged.json"), "{}");
+        var batch = Enumerable.Range(0, 12).Select(i => log.Event("应用", "信息", $"消息 {i}", new string('x', 500))).ToList();
+        var current = batch[^1];
+        DiagnosticLog.Rotate(log.Folder, current.LogPath, 4, 100000);
+        check(batch.Count(x => File.Exists(x.LogPath)) == 3 && File.Exists(current.LogPath) && File.Exists(incident.LogPath),
+            "诊断数量预算优先保留当前消息和近期错误");
+        long bytes = new FileInfo(current.LogPath).Length + new FileInfo(incident.LogPath).Length;
+        DiagnosticLog.Rotate(log.Folder, current.LogPath, 20, bytes);
+        check(batch.Count(x => File.Exists(x.LogPath)) == 1 && File.Exists(current.LogPath) && File.Exists(incident.LogPath),
+            $"诊断按实际文件大小轮转至 {bytes} 字节");
+        check(File.Exists(keep) && nested.GetFiles().Length == 1 && !File.ReadAllText(incident.LogPath).Contains("fixture-secret"),
+            "保留同名格式的外来 JSON，不递归处理子目录，错误内容仍脱敏");
+
+        string link = Path.Combine(root, "linked-folder");
+        try { Directory.CreateSymbolicLink(link, log.Folder); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            Console.WriteLine("SKIP 无创建符号链接权限，未尝试提权：" + ex.GetType().Name);
+            return;
+        }
+        try
+        {
+            try { DiagnosticLog.Rotate(link, current.LogPath, 1, 1); throw new Exception("未阻止重解析目录"); }
+            catch (IOException) { check(File.Exists(incident.LogPath), "拒绝通过重解析目录轮转日志"); }
+        }
+        finally { Directory.Delete(link); }
     }
 
     private static async Task CheckScheduling(ToolboxStore store, Action<bool, string> check)

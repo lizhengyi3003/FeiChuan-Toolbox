@@ -26,6 +26,16 @@ public sealed class DiagnosticRecord
 public sealed class DiagnosticLog(string root)
 {
     private static readonly System.Collections.Concurrent.ConcurrentQueue<DiagnosticRecord> Memory = new();
+    private const int FileLimit = 2500;
+    private const long ByteLimit = 32L * 1024 * 1024;
+    private static readonly Regex OwnedName = new(@"^[0-9]{8}-[0-9]{6}-[a-f0-9]{12}\.json\z", RegexOptions.CultureInvariant);
+    private static readonly Dictionary<string, RotationWindow> RotationWindows = new(StringComparer.OrdinalIgnoreCase);
+    private sealed class RotationWindow
+    {
+        public int Files;
+        public long Bytes;
+    }
+
     public static readonly string[] Categories=["应用","启动管理","数据库","热点","配置迁移","网络","托盘","通知","设置","权限","分析","系统控制"];
     public static readonly string[] Severities=["调试","信息","警告","错误","严重"];
     public string Folder { get; } = Path.Combine(Path.GetFullPath(root), "diagnostics");
@@ -81,9 +91,18 @@ public sealed class DiagnosticLog(string root)
         {
             try
             {
+                KumiryoPrivateFiles.NoLinks(folder);
                 KumiryoPrivateFiles.Directory(folder);
                 item.LogPath = Path.Combine(folder, $"{item.Time:yyyyMMdd-HHmmss}-{item.Id}.json");
-                KumiryoPrivateFiles.Atomic(item.LogPath, Contract.Encode(item)); return item;
+                string json = Contract.Encode(item);
+                KumiryoPrivateFiles.Atomic(item.LogPath, json);
+                try { OnSaved(folder, item.LogPath, System.Text.Encoding.UTF8.GetByteCount(json)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    // Never log a rotation failure into the same directory or duplicate a successful write.
+                    item.StorageWarning = "日志已保存，旧日志清理未完成。";
+                }
+                return item;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Security.SecurityException)
             { item.StorageWarning = "主日志目录不可写，已尝试备用目录。"; item.LogPath = ""; }
@@ -91,6 +110,86 @@ public sealed class DiagnosticLog(string root)
         item.StorageWarning = "日志文件无法写入；本次仅保留在内存，请导出或复制错误信息。";
         Memory.Enqueue(item);while(Memory.Count>100)Memory.TryDequeue(out _);return item;
     }
+    private static void OnSaved(string folder, string current, int bytes)
+    {
+        RotationWindow window;
+        lock (RotationWindows)
+        {
+            if (!RotationWindows.TryGetValue(folder, out var cached))
+            {
+                if (RotationWindows.Count >= 16) RotationWindows.Clear();
+                RotationWindows[folder] = cached = new();
+            }
+            window = cached;
+        }
+        lock (window)
+        {
+            // Reserve space for a short burst without walking the directory on every log entry.
+            if (--window.Files >= 0 && (window.Bytes -= bytes) >= 0) return;
+            Rotate(folder, current, FileLimit - 64, ByteLimit - 2 * 1024 * 1024);
+            window.Files = 64;
+            window.Bytes = 2 * 1024 * 1024;
+        }
+    }
+
+    private static IEnumerable<FileInfo> LogFiles(string folder)
+    {
+        KumiryoPrivateFiles.NoLinks(folder);
+        return new DirectoryInfo(folder).EnumerateFiles("*.json", new EnumerationOptions
+        {
+            AttributesToSkip = FileAttributes.ReparsePoint, RecurseSubdirectories = false, IgnoreInaccessible = false
+        }).Where(file => OwnedName.IsMatch(file.Name));
+    }
+
+    private static DiagnosticRecord? ReadRecord(FileInfo file, bool requireOriginalPath)
+    {
+        try
+        {
+            if (file.Length > 1024 * 1024) return null;
+            var record = Contract.Decode<DiagnosticRecord>(KumiryoPrivateFiles.Read(file.FullName));
+            return file.Name == $"{record.Time:yyyyMMdd-HHmmss}-{record.Id}.json" &&
+                (!requireOriginalPath || file.FullName.Equals(record.LogPath, StringComparison.OrdinalIgnoreCase)) ? record : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+        { return null; }
+    }
+
+    internal static void Rotate(string folder, string current, int maxFiles, long maxBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFiles);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        int count = 0;
+        long size = 0;
+        foreach (var file in LogFiles(folder))
+        {
+            size += file.Length;
+            if (++count > maxFiles || size > maxBytes) break;
+        }
+        if (count <= maxFiles && size <= maxBytes) return;
+
+        // Keep only the retention window in memory, even for a large legacy directory.
+        var kept = new PriorityQueue<FileInfo, (int Priority, long Time)>();
+        var recent = DateTimeOffset.UtcNow.AddDays(-1);
+        size = 0;
+        foreach (var file in LogFiles(folder))
+        {
+            var record = ReadRecord(file, requireOriginalPath: true);
+            if (record is null) continue;
+            bool latest = file.FullName.Equals(current, StringComparison.OrdinalIgnoreCase);
+            bool important = record.Time >= recent && record.Severity is "错误" or "严重";
+            kept.Enqueue(file, (latest ? 2 : important ? 1 : 0, record.Time.UtcTicks));
+            size += file.Length;
+            while (kept.Count > maxFiles || size > maxBytes)
+            {
+                var oldest = kept.Dequeue();
+                if (oldest.FullName.Equals(current, StringComparison.OrdinalIgnoreCase)) return;
+                size -= oldest.Length;
+                KumiryoPrivateFiles.NoLinks(oldest.FullName);
+                oldest.Delete();
+            }
+        }
+    }
+
     public IReadOnlyList<DiagnosticRecord> Recent(string? category=null,string? severity=null,string? search=null,int limit=500)
     {
         var result = new List<DiagnosticRecord>();
@@ -98,10 +197,9 @@ public sealed class DiagnosticLog(string root)
         {
             foreach(string folder in new[]{Folder,FallbackFolder}.Distinct())
             {
-            if (!Directory.Exists(folder)) continue;
-            foreach (string file in Directory.EnumerateFiles(folder, "*.json").OrderDescending().Take(2500))
-                try { if (new FileInfo(file).Length <= 100000) result.Add(Contract.Decode<DiagnosticRecord>(File.ReadAllText(file))); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException) { }
+                if (!Directory.Exists(folder)) continue;
+                foreach (var file in LogFiles(folder).OrderByDescending(x => x.Name, StringComparer.Ordinal).Take(FileLimit))
+                    if (ReadRecord(file, requireOriginalPath: false) is { } record) result.Add(record);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
