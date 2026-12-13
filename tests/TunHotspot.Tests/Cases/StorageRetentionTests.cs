@@ -12,6 +12,7 @@ internal static class StorageRetentionTests
             CheckEvents(store, check);
             await CheckScheduling(store, check);
             CheckBackups(new ToolboxStore(Path.Combine(root.FullName, "upgrade")), check);
+            CheckUpgradeEntry(Path.Combine(root.FullName, "upgrade-entry"), check);
             CheckDiagnostics(Path.Combine(root.FullName, "logs"), check);
         }
         finally { root.Delete(true); }
@@ -94,19 +95,20 @@ internal static class StorageRetentionTests
 
     private static void CheckBackups(ToolboxStore store, Action<bool, string> check)
     {
+        Directory.CreateDirectory(Path.Combine(store.Root, "diagnostics"));
         string[] Copies() => Directory.GetFiles(store.Root, "before-update-*.db");
         store.Set("source", 1);
-        string first = store.CreateUpdateBackup("1.0");
-        check(first == new ToolboxStore(store.Root).CreateUpdateBackup("1.0") && Copies().Length == 1,
-            "相同数据库内容与组件版本即使重新打开也复用核验备份");
+        string first = ToolboxStore.PrepareComponentUpdate(store.Root, "1.0");
+        check(first == ToolboxStore.PrepareComponentUpdate(store.Root, "1.0") && Copies().Length == 1,
+            "相同数据库内容与组件版本复用核验备份");
         using (var db = Open(first))
             check(Scalar(db, "SELECT CAST(value AS INTEGER) FROM metadata WHERE key='source'") == 1,
                 "升级前恢复点可独立读回原数据");
-        string second = store.CreateUpdateBackup("2.0");
+        string second = ToolboxStore.PrepareComponentUpdate(store.Root, "2.0");
         check(first != second && Copies().Length == 2, "不同目标版本独立备份，保留上个恢复点");
         File.SetLastWriteTimeUtc(first, DateTime.UtcNow.AddHours(-1));
         store.Set("source", 2);
-        string third = store.CreateUpdateBackup("2.0");
+        string third = ToolboxStore.PrepareComponentUpdate(store.Root, "2.0");
         check(third != second && Copies().Length == 2 && !File.Exists(first) && File.Exists(second),
             "源库变化后建立新恢复点并按数量淘汰最早副本");
         string own = Path.Combine(store.Root, "before-update-local.db");
@@ -115,23 +117,84 @@ internal static class StorageRetentionTests
         File.Copy(second, manual);
         string legacy = Path.Combine(store.Root, $"before-update-20261201-123456-{Guid.NewGuid():N}.db");
         File.Copy(second, legacy);
-        store.CreateUpdateBackup("2.0", 1);
-        check(File.Exists(third) && !File.Exists(second) && !File.Exists(legacy) && File.Exists(own) && File.Exists(manual),
-            "单份超出预算保留最新核验恢复点，旧格式按预算轮转，手动与未知文件不动");
+        string foreign = Path.Combine(store.Root, $"before-update-20261202-123456-{Guid.NewGuid():N}.db");
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = foreign, Pooling = false }.ToString()))
+        {
+            db.Open();
+            using var create = db.CreateCommand();
+            create.CommandText = """
+                CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
+                INSERT INTO metadata VALUES('schema','"1"');
+                CREATE TABLE unrelated(contents TEXT);
+                """;
+            create.ExecuteNonQuery();
+        }
+        byte[] foreignContents = File.ReadAllBytes(foreign);
+        ToolboxStore.PrepareComponentUpdate(store.Root, "2.0", 1);
+        check(File.Exists(third) && !File.Exists(second) && File.Exists(legacy) && File.Exists(own) && File.Exists(manual),
+            "单份超出预算保留最新核验恢复点，未记录归属的旧格式保留，手动与未知文件不动");
+        check(foreignContents.SequenceEqual(File.ReadAllBytes(foreign)) &&
+            new DiagnosticLog(store.Root).Recent().Any(x => x.Details.Contains("无法清理 2 份") && x.Details.Contains("超出预算")),
+            "同名同版本外来库逐字节保留，未清理数量及预算超额可见");
         var before = File.ReadAllBytes(third);
         using (var writer = Open(Path.Combine(store.Root, "toolbox.db")))
         {
             using var tx = writer.BeginTransaction();
-            try { store.CreateUpdateBackup("3.0"); throw new Exception("并发写入时不应备份"); }
+            try { ToolboxStore.PrepareComponentUpdate(store.Root, "3.0"); throw new Exception("并发写入时不应备份"); }
             catch (IOException) { check(File.Exists(third), "并发写入阻止备份，不删除已有恢复点"); }
         }
         store.Set("schema", "invalid");
-        try { store.CreateUpdateBackup("3.0"); throw new Exception("无效备份被提升"); }
+        try { ToolboxStore.PrepareComponentUpdate(store.Root, "3.0"); throw new Exception("无效备份被提升"); }
         catch (InvalidDataException)
         {
             check(before.SequenceEqual(File.ReadAllBytes(third)) && !Directory.EnumerateFiles(store.Root, "*.partial*").Any() &&
-                Copies().Length == 2, "新副本校验失败，临时文件清除，最后恢复点内容逐字节不变");
+                Copies().Length == 4, "源数据库身份检查失败，未创建临时文件，最后恢复点内容逐字节不变");
         }
+    }
+
+    private static void CheckUpgradeEntry(string root, Action<bool, string> check)
+    {
+        _ = new ToolboxStore(root);
+        string dbPath = Path.Combine(root, "toolbox.db");
+        using (var db = Open(dbPath))
+        using (var sql = db.CreateCommand())
+        {
+            sql.CommandText = """
+                DROP TRIGGER event_bytes_insert;
+                DROP TRIGGER event_bytes_update;
+                DROP TRIGGER event_bytes_delete;
+                DROP TABLE event_usage;
+                INSERT INTO events VALUES('legacy','2020','original');
+                INSERT INTO control_history VALUES('original-control','original');
+                """;
+            sql.ExecuteNonQuery();
+        }
+        var original = File.ReadAllBytes(dbPath);
+        try
+        {
+            ToolboxStore.PrepareComponentUpdate(root, "2.0", 1L << 30, availableBytes: 0);
+            throw new Exception("未在迁移前检查空间");
+        }
+        catch (IOException ex) when (ex.Message.Contains("可用空间不足"))
+        {
+            check(original.SequenceEqual(File.ReadAllBytes(dbPath)) &&
+                !Directory.EnumerateFiles(root, "before-update-*").Any(), "安装入口在低空间时逐字节保留旧库，不执行迁移");
+        }
+        string backup = ToolboxStore.PrepareComponentUpdate(root, "2.0");
+        check(original.SequenceEqual(File.ReadAllBytes(backup)) && original.SequenceEqual(File.ReadAllBytes(dbPath)),
+            "安装入口建立的恢复点与初始化之前的旧库字节一致");
+        _ = new ToolboxStore(root, true);
+        using (var migrated = Open(dbPath))
+            check(Scalar(migrated, "SELECT count(*) FROM event_usage") == 1, "完成恢复点后才允许服务初始化迁移");
+        // Simulate reverting the migrated database in this isolated fixture only.
+        File.Copy(backup, dbPath, overwrite: true);
+        bool unchanged = original.SequenceEqual(File.ReadAllBytes(dbPath));
+        using var rollback = Open(dbPath);
+        check(unchanged &&
+            Scalar(rollback, "SELECT count(*) FROM sqlite_schema WHERE name='event_usage'") == 0 &&
+            Scalar(rollback, "SELECT count(*) FROM events WHERE id='legacy'") == 1 &&
+            Scalar(rollback, "SELECT count(*) FROM control_history WHERE id='original-control'") == 1,
+            "回退副本可重新打开，恢复旧结构、原始事件与控制历史");
     }
 
     private static void CheckDiagnostics(string root, Action<bool, string> check)

@@ -57,8 +57,8 @@ internal static class ComponentInstaller
             if (previous is not null) await Stop();
             if (File.Exists(Path.Combine(DataPaths.MachineRoot,"toolbox.db")))
             {
-                var store = new ToolboxStore(DataPaths.MachineRoot,true);
-                store.CreateUpdateBackup(Contract.ProductVersion + "-" + stamp);
+                // Only the new service's OnStart may initialize/migrate the database.
+                ToolboxStore.PrepareComponentUpdate(DataPaths.MachineRoot, Contract.ProductVersion + "-" + stamp);
             }
             File.WriteAllText(PolicyPath, Contract.Encode(new ComponentPolicy(Contract.Version, owner, Contract.ProductVersion)));
             ProtectFile(PolicyPath,true);
