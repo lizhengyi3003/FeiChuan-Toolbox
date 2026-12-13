@@ -14,6 +14,7 @@ internal static class StorageRetentionTests
             CheckBackups(new ToolboxStore(Path.Combine(root.FullName, "upgrade")), check);
             CheckUpgradeEntry(Path.Combine(root.FullName, "upgrade-entry"), check);
             CheckDiagnostics(Path.Combine(root.FullName, "logs"), check);
+            CheckAutomaticRotation(Path.Combine(root.FullName, "auto-rotate"), check);
         }
         finally { root.Delete(true); }
     }
@@ -231,6 +232,48 @@ internal static class StorageRetentionTests
             catch (IOException) { check(File.Exists(incident.LogPath), "拒绝通过重解析目录轮转日志"); }
         }
         finally { Directory.Delete(link); }
+    }
+
+    private static void CheckAutomaticRotation(string root, Action<bool, string> check)
+    {
+        var log = new DiagnosticLog(root, maxFiles: 2, maxBytes: 100000);
+        Directory.CreateDirectory(log.Folder);
+        var oldest = log.Event("应用", "信息", "token=old-fixture", code: "api_key=code-fixture");
+        var next = log.Event("应用", "信息", "second");
+        var saved = File.ReadAllText(oldest.LogPath);
+        check(!saved.Contains("old-fixture") && !saved.Contains("code-fixture") &&
+            oldest.Operation.Contains("[REDACTED]") && oldest.Code.Contains("[REDACTED]"), "日志操作名和代码均在落盘前脱敏");
+        using (var locked = File.Open(oldest.LogPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var current = log.Record("password=record-fixture", new IOException("synthetic"));
+            check(File.Exists(oldest.LogPath) && !File.Exists(next.LogPath) && File.Exists(current.LogPath) &&
+                current.StorageWarning.Contains("受阻 1 份") && !File.ReadAllText(current.LogPath).Contains("record-fixture"),
+                "自动写入遇到最旧文件无法删除时跳过它，继续淘汰可删除记录");
+            using var other = File.Open(current.LogPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var extra = log.Event("应用", "信息", "last");
+            check(extra.StorageWarning.Contains("受阻 2 份") && extra.StorageWarning.Contains("超出轮转目标 1 份") &&
+                log.Recent().Single(x => x.Id == extra.Id).StorageWarning == extra.StorageWarning,
+                "多个文件阻止删除时仍保存当前消息并持久报告失败和超额");
+        }
+        var recovered = log.Event("应用", "信息", "after-unlock");
+        check(recovered.StorageWarning == "" && Directory.GetFiles(log.Folder, "*.json").Length == 2 &&
+            !File.Exists(oldest.LogPath), "锁释放后的下一次写入自动恢复轮转");
+
+        string fallback = log.FallbackFolder;
+        if (Directory.Exists(fallback)) throw new IOException("备用日志测试目录已存在");
+        Directory.CreateDirectory(fallback);
+        try
+        {
+            var backup = new DiagnosticRecord { Operation = "token=legacy-fixture", Code = "secret=legacy-fixture" };
+            backup.LogPath = Path.Combine(fallback, $"{backup.Time:yyyyMMdd-HHmmss}-{backup.Id}.json");
+            File.WriteAllText(backup.LogPath, Contract.Encode(backup));
+            using var unavailable = File.Open(recovered.LogPath, FileMode.Open, FileAccess.Read, FileShare.None);
+            var read = log.Recent();
+            check(read.All(x => x.Id != recovered.Id) && read.Any(x => x.Id == backup.Id &&
+                !x.Operation.Contains("legacy-fixture") && !x.Code.Contains("legacy-fixture")),
+                "主日志文件不可读时仍读取备用记录，历史操作和代码仅在显示时脱敏");
+        }
+        finally { Directory.Delete(fallback, true); }
     }
 
     private static async Task CheckScheduling(ToolboxStore store, Action<bool, string> check)
