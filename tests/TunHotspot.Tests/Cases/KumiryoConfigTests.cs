@@ -177,18 +177,86 @@ internal static class KumiryoConfigTests
             var previewFolder = Directory.CreateDirectory(Path.Combine(fixture.FullName, "previews", previewId));
             File.WriteAllText(Path.Combine(previewFolder.FullName, "response.json"), Contract.Encode(new KumiryoPreview()));
             check(!KumiryoConfiguration.ReadAdministratorPreview(previewId).CanApply, "未完成的管理员响应禁止进入写入流程");
-            var complete = new KumiryoPreview
-            {
-                Checks = KumiryoConfiguration.VerifyModules(template.Settings, template),
-                UnmanagedTargetFieldCount = 0, PolicyPreservedArrayCount = 3
-            };
-            check(KumiryoTemplateStatus.AdministratorDifferences(complete).Contains("0 处差异"), "完整管理员预览可如实报告零差异");
+            CheckAdministratorPreview(previewId, previewFolder.FullName, target, template, check);
         }
         finally
         {
             KumiryoConfiguration.FixtureRoot.Value = previous;
             fixture.Delete(true);
         }
+    }
+
+    private static void CheckAdministratorPreview(string id, string folder, KumiryoTarget target,
+        KumiryoTemplate template, Action<bool, string> check)
+    {
+        var complete = new KumiryoPreview
+        {
+            Target = target, FileHash = Contract.Hash("fixture"), TemplateHash = KumiryoConfigPlan.TemplateHash(template),
+            Checks = KumiryoConfiguration.VerifyModules(template.Settings, template),
+            UnmanagedTargetFieldCount = 0, PolicyPreservedArrayCount = 3
+        };
+        complete.Checks.Add(new("账号、订阅与登录信息", "通过", "保留"));
+        complete.Checks.Add(new("版本", "通过", "0.2.6"));
+        KumiryoPreview Read(string json)
+        {
+            File.WriteAllText(Path.Combine(folder, "response.json"), json);
+            return KumiryoConfiguration.ReadAdministratorPreview(id);
+        }
+        string valid = Contract.Encode(complete);
+        var empty = Read(valid);
+        check(empty.CanApply && KumiryoTemplateStatus.AdministratorDifferences(empty).Contains("0 处差异"),
+            "管理员响应明确空数组且全部检查一致时允许零差异");
+        void Block(string reason, Action<JsonObject> change)
+        {
+            var response = JsonNode.Parse(valid)!.AsObject();
+            change(response);
+            var blocked = Read(response.ToJsonString());
+            check(!blocked.CanApply && blocked.Blocks.Count > 0 &&
+                KumiryoTemplateStatus.AdministratorDifferences(blocked).Contains("不可用") &&
+                KumiryoAdministratorState.Completed(blocked).Preview is null, reason + "时隐藏数量并禁用应用");
+        }
+        Block("缺失差异数组", r => r.Remove("differences"));
+        Block("差异数组为 null", r => r["differences"] = null);
+        Block("差异包含 null", r => r["differences"]!.AsArray().Add((JsonNode?)null));
+        Block("计数为负", r => r["unmanagedTargetFieldCount"] = -1);
+        Block("保留计数超限", r => r["policyPreservedArrayCount"] = 5);
+        Block("重复模块", r => r["checks"]![0] = r["checks"]![1]!.DeepClone());
+        Block("缺少模块检查", r => r["checks"]!.AsArray().RemoveAt(1));
+        Block("版本未通过", r => r["checks"]![10]!["state"] = "待核对");
+        Block("声明可用性矛盾", r => r["canApply"] = false);
+        Block("文件指纹缺失", r => r.Remove("fileHash"));
+        Block("差异为空但模块待配置", r => r["checks"]![0]!["state"] = "待配置");
+        Block("模块通过但存在差异", r => r["differences"]!.AsArray().Add(
+            JsonSerializer.SerializeToNode(new KumiryoDifference("/overrideDns", "关", "开"), Contract.Json)));
+        Block("未知模块出现差异", r => r["differences"]!.AsArray().Add(
+            JsonSerializer.SerializeToNode(new KumiryoDifference("/unknown", "关", "开"), Contract.Json)));
+        check(!Read(valid.Insert(1, "\"differences\":[],")).CanApply, "重复差异字段不可用于确认");
+
+        complete.Differences = [new("/overrideDns", "关", "开")];
+        complete.Checks[0] = KumiryoConfiguration.ModuleChecks(complete.Differences)[0];
+        var changes = Read(Contract.Encode(complete));
+        check(changes.CanApply && KumiryoTemplateStatus.AdministratorDifferences(changes).Contains("1 处差异"),
+            "单项变更与模块汇总相符时可预览");
+        complete.Checks[0] = complete.Checks[0] with { Detail = "所选模板声明字段有 2 处差异。" };
+        check(!Read(Contract.Encode(complete)).CanApply, "模块差异数量矛盾时禁止应用");
+
+        var state = KumiryoAdministratorState.Completed(Read(Contract.Encode(new KumiryoPreview { Blocks = ["旧阻塞"] })));
+        check(state.Preview is null && state.BlockingReasons == "旧阻塞", "保留本次返回的具体阻塞原因");
+        state = KumiryoAdministratorState.Waiting;
+        check(state.Preview is null && state.BlockingReasons == "", "新核验开始时清除旧理由与可应用结果");
+        foreach (var (error, expected) in new (Exception, string)[]
+        {
+            (new System.ComponentModel.Win32Exception(1223), "已取消"),
+            (new OperationCanceledException(), "超时"),
+            (new InvalidOperationException("新失败"), "新失败")
+        })
+        {
+            state = KumiryoAdministratorState.Failed(error);
+            check(state.Preview is null && !state.BlockingReasons.Contains("旧阻塞") &&
+                (state.Title + state.BlockingReasons).Contains(expected), expected + "时仅显示当前原因且禁止应用");
+        }
+        state = KumiryoAdministratorState.Completed(changes);
+        check(state.Preview?.CanApply == true && state.BlockingReasons == "", "重新核验成功后仅使用新结果");
     }
 
     private static async Task CheckDnsReview(KumiryoTarget target, KumiryoTemplate template, JsonObject before,

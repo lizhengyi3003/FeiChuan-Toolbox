@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
 
@@ -76,7 +77,7 @@ public static class KumiryoConfiguration
                 if (!config.ContainsKey(module.Key)) result.Blocks.Add("客户端缺少设置模块：" + module.Name + "，请核对客户端版本。");
             }
             result.Differences = KumiryoConfigPlan.Differences(config, template);
-            result.Checks = VerifyModules(config, template);
+            result.Checks = ModuleChecks(result.Differences);
             result.Checks.Add(new("账号、订阅与登录信息", "通过", "保留目标电脑自身的内容，不纳入迁移模板。"));
             result.Checks.Add(new("版本", target.Version == template.SourceVersion ? "通过" : "待核对", $"目标 {target.Version}；模板 {template.SourceVersion}。"));
             if (target.Version != template.SourceVersion) result.Blocks.Add("客户端版本与已验证的模板不同。本版先显示差异和导出，不自动写入未知版本。");
@@ -98,9 +99,11 @@ public static class KumiryoConfiguration
         catch (Exception ex) { result.Blocks.Add(SafeError(ex)); }
         return result;
     }
-    public static List<KumiryoCheck> VerifyModules(JsonObject config, KumiryoTemplate template)
+    public static List<KumiryoCheck> VerifyModules(JsonObject config, KumiryoTemplate template) =>
+        ModuleChecks(KumiryoConfigPlan.Differences(config, template));
+
+    internal static List<KumiryoCheck> ModuleChecks(IReadOnlyList<KumiryoDifference> differences)
     {
-        var differences = KumiryoConfigPlan.Differences(config, template);
         return KumiryoConfigPlan.Modules.Select(module =>
         {
             var path = "/" + module.Key;
@@ -268,13 +271,36 @@ public static class KumiryoConfiguration
         if (preview.NeedsAdministrator) { preview.NeedsAdministrator = false; preview.Blocks.Add("管理员核验仍无法取得所需访问权限，未执行注入。"); }
         KumiryoPrivateFiles.Atomic(Path.Combine(folder, "response.json"), Contract.Encode(preview)); return 0;
     }
+    private static readonly JsonSerializerOptions AdministratorJson = new(Contract.Json)
+    {
+        PropertyNameCaseInsensitive = false,
+        AllowDuplicateProperties = false,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
+    };
+
     public static KumiryoPreview ReadAdministratorPreview(string id)
     {
         if (!Guid.TryParseExact(id, "N", out _)) throw new InvalidDataException("核验编号无效。");
-        var preview = Contract.Decode<KumiryoPreview>(KumiryoPrivateFiles.Read(Path.Combine(Root, "previews", id, "response.json")));
-        if (preview.CanApply && !KumiryoTemplateStatus.AdministratorPreviewComplete(preview))
-            preview.Blocks.Add("管理员预览信息不完整，请重新核验。");
-        return preview;
+        string json = KumiryoPrivateFiles.Read(Path.Combine(Root, "previews", id, "response.json"));
+        const string incomplete = "管理员预览信息缺失或不一致，请重新核验。";
+        try
+        {
+            // A missing collection must not inherit the empty default of a new preview.
+            var response = JsonSerializer.Deserialize<JsonElement>(json, AdministratorJson);
+            if (response.ValueKind != JsonValueKind.Object) return new() { Blocks = [incomplete] };
+            var preview = response.Deserialize<KumiryoPreview>(AdministratorJson);
+            if (preview is null) return new() { Blocks = [incomplete] };
+            if (preview.Blocks.Count > 0)
+                return new() { Blocks = preview.Blocks.Select(x => string.IsNullOrWhiteSpace(x) ? incomplete : x).ToList() };
+            if (!response.TryGetProperty("differences", out var differences) || differences.ValueKind != JsonValueKind.Array ||
+                !response.TryGetProperty("blocks", out _) || !response.TryGetProperty("rules", out _) ||
+                !response.TryGetProperty("needsAdministrator", out _) ||
+                !response.TryGetProperty("canApply", out var canApply) || canApply.ValueKind != JsonValueKind.True ||
+                !KumiryoTemplateStatus.AdministratorPreviewComplete(preview))
+                return new() { Blocks = [incomplete] };
+            return preview;
+        }
+        catch (JsonException) { return new() { Blocks = [incomplete] }; }
     }
     internal static string SaveOperation(KumiryoOperation operation)
     {

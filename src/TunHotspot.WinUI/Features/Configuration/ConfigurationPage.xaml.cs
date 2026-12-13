@@ -330,17 +330,31 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         if (choice != ContentDialogResult.Primary) return;
         await Launch(KumiryoConfiguration.Create(_preview, _template, allowUiStopFallback: uiFallback.IsChecked == true), false);
     }
+    private void ShowAdministratorState(KumiryoAdministratorState state)
+    {
+        if (_disposed) return;
+        Notice.IsOpen = false;
+        _preview = state.Preview;
+        StatusTitle.Text = state.Title;
+        StatusDetail.Text = state.Preview is { } preview
+            ? $"{KumiryoTemplateStatus.AdministratorDifferences(preview)}{PreviewCoverageDetail(preview)} 本次只读核验。"
+            : "差异数暂不可用。";
+        BlockingReasons.Text = state.BlockingReasons;
+        ShowChecks(state.Preview?.Checks ?? []);
+        DifferenceItems.ItemsSource = state.Preview?.Differences.Take(200)
+            .Select(x => $"{x.Path}\n{x.Before} → {x.After}").ToList();
+        UpdateButtons();
+    }
+
     private async Task AdministratorCheck()
     {
-        if (_qa || _busy || _target is null) return;
-        _preview = null;
-        StatusTitle.Text = "管理员预览尚未完成";
-        StatusDetail.Text = "差异数暂不可用。";
-        DifferenceItems.ItemsSource = null;
-        ShowChecks([]);
-        string id = KumiryoConfiguration.CreateAdministratorPreview(_target, _template); SetBusy(true);
+        if (_qa || _busy || _disposed) return;
+        SetBusy(true);
+        ShowAdministratorState(KumiryoAdministratorState.Waiting);
         try
         {
+            if (_target is null) throw new InvalidOperationException("请选择客户端并重新预览。");
+            string id = KumiryoConfiguration.CreateAdministratorPreview(_target, _template);
             var start = new ProcessStartInfo(AdminClient.EnginePath) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
             foreach (string value in new[] { "--kumiryo-preview", id, "--owner", Contract.Sid }) start.ArgumentList.Add(value);
             using var process = await Task.Run(() => Process.Start(start)) ?? throw new IOException("管理员核验未启动。");
@@ -348,13 +362,9 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             if (_disposed) return;
             if (process.ExitCode == 43) throw new InvalidOperationException("管理员授权必须使用发起操作的同一 Windows 账户，未读取其他账户配置。");
             if (process.ExitCode != 0) throw new InvalidOperationException("管理员核验未完成，未执行配置修改。请核对标准配置目录及客户端安装。");
-            _preview = KumiryoConfiguration.ReadAdministratorPreview(id);
-            ShowChecks(_preview.Checks); BlockingReasons.Text = string.Join("\n", _preview.Blocks);
-            DifferenceItems.ItemsSource = _preview.Differences.Take(200).Select(x => $"{x.Path}\n{x.Before} → {x.After}").ToList();
-            StatusTitle.Text = _preview.CanApply ? "管理员核验已完成" : "管理员核验发现待处理项";
-            StatusDetail.Text = $"{KumiryoTemplateStatus.AdministratorDifferences(_preview)}{PreviewCoverageDetail(_preview)} 本次只读核验。";
+            ShowAdministratorState(KumiryoAdministratorState.Completed(KumiryoConfiguration.ReadAdministratorPreview(id)));
         }
-        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223) { Tell("管理员核验已取消", "Windows UAC 授权已取消，没有修改客户端配置。", InfoBarSeverity.Warning); }
+        catch (Exception ex) { ShowAdministratorState(KumiryoAdministratorState.Failed(ex)); }
         finally { if (!_disposed) SetBusy(false); }
     }
     private async Task Launch(string id, bool recover)

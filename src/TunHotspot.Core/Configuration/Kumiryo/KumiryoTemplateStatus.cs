@@ -23,6 +23,26 @@ public sealed record KumiryoTemplateSelection(KumiryoTemplateOrigin Origin, stri
 
 public sealed record KumiryoTemplateFreshness(string Title, string Detail, bool ConfirmedCurrent);
 
+public sealed record KumiryoAdministratorState(string Title, KumiryoPreview? Preview, string BlockingReasons)
+{
+    public static KumiryoAdministratorState Waiting => new("管理员预览尚未完成", null, "");
+
+    public static KumiryoAdministratorState Completed(KumiryoPreview preview) =>
+        KumiryoTemplateStatus.AdministratorPreviewComplete(preview)
+            ? new("管理员核验已完成", preview, "")
+            : new("管理员核验发现待处理项", null, preview.Blocks.Count > 0
+                ? string.Join("\n", preview.Blocks) : "管理员预览未完成，请重新核验。");
+
+    public static KumiryoAdministratorState Failed(Exception error) => error switch
+    {
+        System.ComponentModel.Win32Exception { NativeErrorCode: 1223 } =>
+            new("管理员核验已取消", null, "Windows UAC 授权已取消，没有修改客户端配置。"),
+        OperationCanceledException or TimeoutException =>
+            new("管理员核验超时", null, "未在规定时间内收到核验结果，请重新预览。"),
+        _ => new("管理员核验未完成", null, KumiryoConfiguration.SafeError(error))
+    };
+}
+
 public static class KumiryoTemplateStatus
 {
     public static readonly TimeSpan OnlineCheckLifetime = TimeSpan.FromHours(24);
@@ -63,9 +83,27 @@ public static class KumiryoTemplateStatus
 
     public const string SettingsBoundary = "按所选模板声明的字段及保留策略比较。未由模板管理的目标字段会保留；对象按字段合并，数组按整表替换，保留策略明确跳过的数组不计入差异。结果一致不代表曾执行应用，也不代表运行核心已经核验。";
 
-    internal static bool AdministratorPreviewComplete(KumiryoPreview preview) =>
-        preview.CanApply && preview.UnmanagedTargetFieldCount.HasValue && preview.PolicyPreservedArrayCount.HasValue &&
-        KumiryoConfigPlan.Modules.All(module => preview.Checks.Any(check => check.Name == module.Name));
+    internal static bool AdministratorPreviewComplete(KumiryoPreview preview)
+    {
+        static bool IsHash(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigit);
+        if (!preview.CanApply || preview.UnmanagedTargetFieldCount is not >= 0 ||
+            preview.PolicyPreservedArrayCount is not (>= 0 and <= 4) || preview.Rules < 0 ||
+            !IsHash(preview.FileHash) || !IsHash(preview.TemplateHash) ||
+            preview.Checks.Count != KumiryoConfigPlan.Modules.Length + 2 ||
+            preview.Checks.Any(x => x is null) || preview.Checks.Select(x => x.Name).Distinct().Count() != preview.Checks.Count)
+            return false;
+
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var difference in preview.Differences)
+        {
+            if (difference is null || !paths.Add(difference.Path) ||
+                !KumiryoConfigPlan.Modules.Any(m => difference.Path == "/" + m.Key ||
+                    difference.Path.StartsWith("/" + m.Key + "/", StringComparison.Ordinal))) return false;
+        }
+        return preview.Checks.Any(x => x is { Name: "版本", State: "通过" }) &&
+            preview.Checks.Any(x => x is { Name: "账号、订阅与登录信息", State: "通过" }) &&
+            KumiryoConfiguration.ModuleChecks(preview.Differences).All(preview.Checks.Contains);
+    }
 
     public static string AdministratorDifferences(KumiryoPreview preview) =>
         AdministratorPreviewComplete(preview)
