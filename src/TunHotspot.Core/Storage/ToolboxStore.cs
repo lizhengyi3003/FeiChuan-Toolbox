@@ -438,6 +438,35 @@ public sealed class ToolboxStore
     public void RemoveWatch(string id) => Execute("DELETE FROM watches WHERE id=$id", ("$id", id));
     private const string UpsertAlert = "INSERT INTO alerts VALUES($id,$data) ON CONFLICT(id) DO UPDATE SET data=excluded.data";
     public void SaveAlert(AlertEvent alert) => Execute(UpsertAlert, ("$id", alert.Id), ("$data", Contract.Encode(alert)));
+    internal void SaveMonitorGap(ObservedEvent gap)
+    {
+        using var db = Open();
+        LimitEventLockWait(db);
+        using var tx = db.BeginTransaction();
+        using var command = db.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = "SELECT data FROM alerts";
+        string key = Contract.Hash("monitor|" + gap.Name);
+        AlertEvent? alert = null;
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                var existing = Contract.Decode<AlertEvent>(reader.GetString(0));
+                if (existing.EntryId == key && !existing.Resolved && existing.Actual == gap.Detail &&
+                    (alert is null || existing.LastSeen > alert.LastSeen)) alert = existing;
+            }
+        }
+        if (alert is null) alert = new() { EntryId = key, Title = "监测覆盖需要核实：" + gap.Name,
+            Expected = "采集链路可用", Actual = gap.Detail, Evidence = "监测故障记录，不表示其他软件修改了启动配置。" };
+        else { alert.LastSeen = DateTimeOffset.UtcNow; alert.Count++; }
+        command.CommandText = UpsertAlert;
+        command.Parameters.AddWithValue("$id", alert.Id);
+        command.Parameters.AddWithValue("$data", Contract.Encode(alert));
+        command.ExecuteNonQuery();
+        tx.Commit();
+    }
+
     public void MergeRemoteAlerts(IEnumerable<AlertEvent> alerts)
     {
         var incoming = alerts.ToList();

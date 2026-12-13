@@ -11,6 +11,7 @@ internal static class StorageRetentionTests
             var store = new ToolboxStore(Path.Combine(root.FullName, "events"));
             CheckEvents(store, check);
             await CheckScheduling(store, check);
+            await CheckEventWriter(Path.Combine(root.FullName, "writer"), check);
             CheckBackups(new ToolboxStore(Path.Combine(root.FullName, "upgrade")), check);
             CheckUpgradeEntry(Path.Combine(root.FullName, "upgrade-entry"), check);
             CheckDiagnostics(Path.Combine(root.FullName, "logs"), check);
@@ -274,6 +275,85 @@ internal static class StorageRetentionTests
                 "主日志文件不可读时仍读取备用记录，历史操作和代码仅在显示时脱敏");
         }
         finally { Directory.Delete(fallback, true); }
+    }
+
+    private static async Task CheckEventWriter(string root, Action<bool, string> check)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "diagnostics"));
+        var store = new ToolboxStore(root);
+        var log = new DiagnosticLog(root);
+        using var db = Open(Path.Combine(store.Root, "toolbox.db"));
+        using var command = db.CreateCommand();
+        async Task Until(Func<bool> condition)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            while (!condition()) await Task.Delay(50, timeout.Token);
+        }
+        command.CommandText = """
+            CREATE TRIGGER block_second BEFORE INSERT ON alerts
+            WHEN json_extract(NEW.data,'$.actual')='late'
+            BEGIN SELECT RAISE(ABORT,'synthetic alert failure'); END;
+            """;
+        command.ExecuteNonQuery();
+        using (var monitor = new LiveMonitor(store, "fixture"))
+        {
+            monitor.Enqueue(new() { Kind = "监测缺口", Name = "fixture", Detail = "first" });
+            monitor.Enqueue(new() { Kind = "监测缺口", Name = "fixture", Detail = "late" });
+            monitor.StartEventWriter();
+            await Until(() => log.Recent().Any(x => x.Operation == "监测缺口告警保存暂时受阻"));
+            check(store.Events().Count == 2 && store.Alerts is [{ Actual: "first", Count: 1 }],
+                "真实写入循环连续三次告警失败后保留待写项，不丢弃先前事件");
+            command.CommandText = "DROP TRIGGER block_second";
+            command.ExecuteNonQuery();
+            await Until(() => store.Alerts.Count == 2);
+            await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            check(store.Alerts.All(x => x.Count == 1) && store.Alerts.Any(x => x.Actual == "late") &&
+                monitor.State == "已停止", "数据库恢复后无需额外事件即可重试，已保存告警不重复累加");
+        }
+        command.CommandText = """
+            CREATE TRIGGER block_events BEFORE INSERT ON events
+            BEGIN SELECT RAISE(ABORT,'synthetic event failure'); END;
+            """;
+        command.ExecuteNonQuery();
+        using (var monitor = new LiveMonitor(store, "fixture"))
+        {
+            monitor.Enqueue(new() { Kind = "监测缺口", Name = "fixture", Detail = "count-only" });
+            monitor.StartEventWriter();
+            await Until(() => log.Recent().Any(x => x.Operation == "运行事件保存暂时受阻"));
+            monitor.Enqueue(new() { Kind = "监测缺口", Name = "fixture", Detail = "queued" });
+            monitor.Enqueue(new() { Kind = "other", Name = "fixture" });
+            await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var record = log.Recent().Single(x => x.Operation == "停止监测时的未保存记录");
+            check(record.Details.Contains("事件 3 条") && record.Details.Contains("告警 2 条") &&
+                !record.Details.Contains("count-only") && monitor.State.Contains(record.Details),
+                "停机保存失败时汇总当前批次和排队事件，仅持久化遗漏数");
+        }
+        command.CommandText = "DROP TRIGGER block_events";
+        command.ExecuteNonQuery();
+        command.CommandText = """
+            CREATE TRIGGER block_alert BEFORE INSERT ON alerts
+            BEGIN SELECT RAISE(ABORT,'synthetic permanent failure'); END;
+            """;
+        command.ExecuteNonQuery();
+        using (var monitor = new LiveMonitor(store, "fixture"))
+        {
+            monitor.Enqueue(new() { Kind = "监测缺口", Name = "fixture", Detail = "unavailable" });
+            monitor.StartEventWriter();
+            await Until(() => log.Recent().Count(x => x.Operation == "监测缺口告警保存暂时受阻") == 2);
+            await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            check(monitor.State.Contains("事件 0 条，未保存监测缺口告警 1 条") &&
+                log.Recent().Any(x => x.Operation == "停止监测时的未保存记录" && monitor.State.Contains(x.Details)),
+                "仅告警未能落盘时单独报告一条遗漏，不误计原事件");
+        }
+        command.CommandText = "DROP TRIGGER block_alert";
+        command.ExecuteNonQuery();
+        using (var monitor = new LiveMonitor(store, "fixture"))
+        {
+            for (int i = 0; i < 305; i++) monitor.Enqueue(new() { Kind = "other" });
+            monitor.StartEventWriter();
+            await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            check(store.Events().Count == 308 && monitor.State == "已停止", "正常停机排空超过单批容量的事件");
+        }
     }
 
     private static async Task CheckScheduling(ToolboxStore store, Action<bool, string> check)

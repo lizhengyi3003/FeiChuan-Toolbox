@@ -27,6 +27,8 @@ public sealed class LiveMonitor : IDisposable
     private long _etwLost;
     private long _registryHints;
     private long _dropped;
+    private long _missedGapAlerts;
+    private int _pendingGapAlerts;
     private long _lastChange;
     private long _lastScan;
     private string _registryHash = "";
@@ -66,6 +68,15 @@ public sealed class LiveMonitor : IDisposable
                 return Task.CompletedTask;
             }, TimeSpan.FromHours(1), error => ReportFailure(error, "维护事件与快照"), _stop.Token)));
             _tasks.Add(Task.Run(WatchStartupFolders));
+        }
+    }
+
+    internal void StartEventWriter()
+    {
+        lock (_lifecycleGate)
+        {
+            if (_stopping || _tasks.Count != 0) return;
+            _tasks.Add(Task.Run(RecordEvents));
         }
     }
 
@@ -208,7 +219,9 @@ public sealed class LiveMonitor : IDisposable
             catch (ObjectDisposedException) { }
         }
         _store.Set("monitorHeartbeat", new { time = DateTimeOffset.UtcNow, state = State, privilege = Contract.Privilege, paused = Paused,
-            dropped = Interlocked.Read(ref _dropped), etwLost = _etwLost, registryHints = Interlocked.Read(ref _registryHints) });
+            dropped = Interlocked.Read(ref _dropped),
+            pendingGapAlerts = Volatile.Read(ref _pendingGapAlerts), missedGapAlerts = Interlocked.Read(ref _missedGapAlerts),
+            etwLost = _etwLost, registryHints = Interlocked.Read(ref _registryHints) });
         if (Paused) return;
         string hash = RegistryStamp();
         if (_registryHash.Length > 0 && hash != _registryHash) Changed();
@@ -279,39 +292,77 @@ public sealed class LiveMonitor : IDisposable
         Enqueue(entry);
     }
 
-    private void Enqueue(ObservedEvent entry)
+    internal void Enqueue(ObservedEvent entry)
     {
-        if (!_events.Writer.TryWrite(entry)) Interlocked.Increment(ref _dropped);
+        if (_events.Writer.TryWrite(entry)) return;
+        Interlocked.Increment(ref _dropped);
+        if (entry.Kind == "监测缺口") Interlocked.Increment(ref _missedGapAlerts);
     }
+
     private async Task RecordEvents()
     {
+        // Keep one in-flight batch in addition to the bounded channel. Retry only the
+        // unfinished step, so persisted alerts are never incremented again by a retry.
         while (await _events.Reader.WaitToReadAsync())
         {
             var batch = new List<ObservedEvent>();
             while (batch.Count < 300 && _events.Reader.TryRead(out var item)) batch.Add(item);
-            if (!await SaveWithRetry(() => _store.AddEvents(batch), "运行事件保存"))
+            var gaps = batch.Where(x => x.Kind == "监测缺口").ToList();
+            Volatile.Write(ref _pendingGapAlerts, gaps.Count);
+            if (!await PersistUntilStopped(() => _store.AddEvents(batch), "运行事件保存"))
             {
-                Interlocked.Add(ref _dropped, batch.Count);
-                if (_stopping)
+                CountUnwritten(batch.Count);
+                return;
+            }
+            foreach (var gap in gaps)
+            {
+                if (!await PersistUntilStopped(() => _store.SaveMonitorGap(gap), "监测缺口告警保存"))
                 {
-                    while (_events.Reader.TryRead(out _)) Interlocked.Increment(ref _dropped);
+                    CountUnwritten(0);
                     return;
                 }
-            }
-            foreach (var gap in batch.Where(x => x.Kind == "监测缺口"))
-            {
-                await SaveWithRetry(() =>
-                {
-                    string key = Contract.Hash("monitor|" + gap.Name);
-                    var alert = _store.Alerts.FirstOrDefault(x => x.EntryId == key && !x.Resolved && x.Actual == gap.Detail);
-                    if (alert is null) alert = new() { EntryId = key, Title = "监测覆盖需要核实：" + gap.Name,
-                        Expected = "采集链路可用", Actual = gap.Detail, Evidence = "监测故障记录，不表示其他软件修改了启动配置。" };
-                    else { alert.LastSeen = DateTimeOffset.UtcNow; alert.Count++; }
-                    _store.SaveAlert(alert);
-                }, "监测缺口告警保存");
+                Interlocked.Decrement(ref _pendingGapAlerts);
             }
             if (!_stopping) await Task.Delay(250);
         }
+    }
+
+    private async Task<bool> PersistUntilStopped(Action write, string operation)
+    {
+        int failures = 0;
+        while (true)
+        {
+            if (await SaveWithRetry(write, operation)) return true;
+            if (_stopping) return false;
+            if (failures == 0)
+                ReportBacklog(operation + "暂时受阻", $"当前批次待写监测缺口告警 {Volatile.Read(ref _pendingGapAlerts)} 条，将继续重试。");
+            int seconds = Math.Min(30, 1 << Math.Min(failures++, 5));
+            try { await Task.Delay(TimeSpan.FromSeconds(seconds), _stop.Token); }
+            catch (OperationCanceledException) when (_stopping)
+            {
+                // One final attempt after cancelling a backoff. No further wait on shutdown.
+                return await SaveWithRetry(write, operation);
+            }
+        }
+    }
+
+    private void CountUnwritten(int currentEvents)
+    {
+        long events = currentEvents;
+        long gaps = Interlocked.Exchange(ref _pendingGapAlerts, 0);
+        while (_events.Reader.TryRead(out var pending))
+        {
+            events++;
+            if (pending.Kind == "监测缺口") gaps++;
+        }
+        Interlocked.Add(ref _dropped, events);
+        Interlocked.Add(ref _missedGapAlerts, gaps);
+    }
+
+    private void ReportBacklog(string operation, string detail)
+    {
+        try { new DiagnosticLog(_store.Root).Event("启动管理", "错误", operation, detail); }
+        catch (Exception) { /* Shutdown must still release watchers if both log stores fail. */ }
     }
 
     private async Task<bool> SaveWithRetry(Action save, string operation)
@@ -325,7 +376,12 @@ public sealed class LiveMonitor : IDisposable
                 if (_stopping || attempt >= 2) return false;
             }
             try { await Task.Delay(250 << attempt, _stop.Token); }
-            catch (OperationCanceledException) when (_stopping) { return false; }
+            catch (OperationCanceledException) when (_stopping)
+            {
+                // A stop during the short retry delay also gets one final flush.
+                try { save(); return true; }
+                catch (Exception) { return false; }
+            }
         }
     }
 
@@ -345,6 +401,10 @@ public sealed class LiveMonitor : IDisposable
         _events.Writer.TryComplete();
         try { await Task.WhenAll(_tasks).ConfigureAwait(false); }
         catch (Exception ex) { new DiagnosticLog(_store.Root).Record("停止启动管理监测", ex); }
+        long events = Interlocked.Read(ref _dropped);
+        long alerts = Interlocked.Read(ref _missedGapAlerts);
+        string? loss = events == 0 && alerts == 0 ? null : $"本次监测未保存事件 {events} 条，未保存监测缺口告警 {alerts} 条。";
+        if (loss is not null) ReportBacklog("停止监测时的未保存记录", loss);
         // Service-initiated scans can run outside the monitor's own task list.
         await _scanGate.WaitAsync().ConfigureAwait(false);
         try
@@ -357,7 +417,7 @@ public sealed class LiveMonitor : IDisposable
                 _registryWatches.Clear();
             }
             _stop.Dispose();
-            State = "已停止";
+            State = loss is null ? "已停止" : "已停止。" + loss;
         }
         finally { _scanGate.Release(); }
     }
