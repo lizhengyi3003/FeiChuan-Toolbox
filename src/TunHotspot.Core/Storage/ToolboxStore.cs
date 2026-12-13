@@ -49,6 +49,9 @@ public sealed class ToolboxStore
             CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, time TEXT NOT NULL, data TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS event_time ON events(time);
+            CREATE TABLE IF NOT EXISTS monitor_gap_outbox (
+                event_id TEXT PRIMARY KEY, name TEXT NOT NULL, detail TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS event_usage (
                 id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, pending_through INTEGER NOT NULL
             );
@@ -438,33 +441,62 @@ public sealed class ToolboxStore
     public void RemoveWatch(string id) => Execute("DELETE FROM watches WHERE id=$id", ("$id", id));
     private const string UpsertAlert = "INSERT INTO alerts VALUES($id,$data) ON CONFLICT(id) DO UPDATE SET data=excluded.data";
     public void SaveAlert(AlertEvent alert) => Execute(UpsertAlert, ("$id", alert.Id), ("$data", Contract.Encode(alert)));
-    internal void SaveMonitorGap(ObservedEvent gap)
+    // Consume one record per transaction. The alert increment and acknowledgement
+    // either both commit or both roll back, even if another writer is recovering.
+    internal void FlushMonitorGaps(Action<int>? reportPending = null)
     {
         using var db = Open();
         LimitEventLockWait(db);
-        using var tx = db.BeginTransaction();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM monitor_gap_outbox";
+        int pending = checked((int)(long)command.ExecuteScalar()!);
+        reportPending?.Invoke(pending);
+        for (int i = 0; i < pending; i++)
+        {
+            using var tx = db.BeginTransaction();
+            command.Transaction = tx;
+            command.CommandText = "SELECT event_id,name,detail FROM monitor_gap_outbox ORDER BY rowid LIMIT 1";
+            string id, name, detail;
+            using (var row = command.ExecuteReader())
+            {
+                if (!row.Read()) return;
+                id = row.GetString(0);
+                name = row.GetString(1);
+                detail = row.GetString(2);
+            }
+            SaveMonitorGap(db, tx, name, detail);
+            command.CommandText = "DELETE FROM monitor_gap_outbox WHERE event_id=$id";
+            command.Parameters.AddWithValue("$id", id);
+            if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("监测缺口待写记录已变化。");
+            command.Parameters.Clear();
+            tx.Commit();
+            reportPending?.Invoke(pending - i - 1);
+        }
+    }
+
+    private static void SaveMonitorGap(SqliteConnection db, SqliteTransaction tx, string name, string detail)
+    {
         using var command = db.CreateCommand();
         command.Transaction = tx;
         command.CommandText = "SELECT data FROM alerts";
-        string key = Contract.Hash("monitor|" + gap.Name);
+        string key = Contract.Hash("monitor|" + name);
         AlertEvent? alert = null;
         using (var reader = command.ExecuteReader())
         {
             while (reader.Read())
             {
                 var existing = Contract.Decode<AlertEvent>(reader.GetString(0));
-                if (existing.EntryId == key && !existing.Resolved && existing.Actual == gap.Detail &&
+                if (existing.EntryId == key && !existing.Resolved && existing.Actual == detail &&
                     (alert is null || existing.LastSeen > alert.LastSeen)) alert = existing;
             }
         }
-        if (alert is null) alert = new() { EntryId = key, Title = "监测覆盖需要核实：" + gap.Name,
-            Expected = "采集链路可用", Actual = gap.Detail, Evidence = "监测故障记录，不表示其他软件修改了启动配置。" };
+        if (alert is null) alert = new() { EntryId = key, Title = "监测覆盖需要核实：" + name,
+            Expected = "采集链路可用", Actual = detail, Evidence = "监测故障记录，不表示其他软件修改了启动配置。" };
         else { alert.LastSeen = DateTimeOffset.UtcNow; alert.Count++; }
         command.CommandText = UpsertAlert;
         command.Parameters.AddWithValue("$id", alert.Id);
         command.Parameters.AddWithValue("$data", Contract.Encode(alert));
-        command.ExecuteNonQuery();
-        tx.Commit();
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("监测缺口告警未保存。");
     }
 
     public void MergeRemoteAlerts(IEnumerable<AlertEvent> alerts)
@@ -591,12 +623,25 @@ public sealed class ToolboxStore
 
     public void AddEvents(IEnumerable<ObservedEvent> events) => AddEvents(events, EventCapacityBytes);
 
-    internal void AddEvents(IEnumerable<ObservedEvent> events, long capacity)
+    internal const int EventBatchLimit = 300;
+
+    // Imported events already carry their own remote alerts. Only live observations
+    // create local reminders. The outbox survives event retention and process exit.
+    internal void AddMonitorEvents(IReadOnlyList<ObservedEvent> events)
+    {
+        if (events.Count > EventBatchLimit) throw new ArgumentOutOfRangeException(nameof(events));
+        AddEvents(events, EventCapacityBytes, monitor: true);
+    }
+
+    internal void AddEvents(IEnumerable<ObservedEvent> events, long capacity) =>
+        AddEvents(events, capacity, monitor: false);
+
+    private void AddEvents(IEnumerable<ObservedEvent> events, long capacity, bool monitor)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         using var db = Open();
         LimitEventLockWait(db);
-        foreach (var batch in events.Chunk(300))
+        foreach (var batch in events.Chunk(EventBatchLimit))
         {
             using var tx = db.BeginTransaction();
             using var c = db.CreateCommand();
@@ -605,7 +650,10 @@ public sealed class ToolboxStore
             var id = c.Parameters.Add("$id", SqliteType.Text);
             var time = c.Parameters.Add("$time", SqliteType.Text);
             var data = c.Parameters.Add("$data", SqliteType.Text);
-            int oversized = 0;
+            using var enqueue = db.CreateCommand();
+            enqueue.Transaction = tx;
+            enqueue.CommandText = "INSERT INTO monitor_gap_outbox VALUES($event,$name,$detail)";
+            int oversized = 0, queued = 0;
             foreach (var item in batch)
             {
                 string text = Contract.Encode(item);
@@ -613,7 +661,21 @@ public sealed class ToolboxStore
                 id.Value = item.Id;
                 time.Value = item.Time.ToUniversalTime().ToString("O");
                 data.Value = text;
-                c.ExecuteNonQuery();
+                if (c.ExecuteNonQuery() != 1 || !monitor || item.Kind != "监测缺口") continue;
+                enqueue.Parameters.AddWithValue("$event", item.Id);
+                enqueue.Parameters.AddWithValue("$name", item.Name);
+                enqueue.Parameters.AddWithValue("$detail", item.Detail);
+                if (enqueue.ExecuteNonQuery() != 1) throw new InvalidDataException("监测缺口待写记录未保存。");
+                enqueue.Parameters.Clear();
+                queued++;
+            }
+            if (queued > 0)
+            {
+                // Bound the shared queue under the same SQLite write lock, including
+                // simultaneous monitor processes. Retry after draining older records.
+                c.CommandText = "SELECT COUNT(*) FROM monitor_gap_outbox";
+                if ((long)c.ExecuteScalar()! > EventBatchLimit)
+                    throw new IOException("监测缺口待写队列已满，请先处理此前的记录。");
             }
             bool more = TrimEventBatch(db, tx, capacity, oversized, foreground: true);
             tx.Commit();

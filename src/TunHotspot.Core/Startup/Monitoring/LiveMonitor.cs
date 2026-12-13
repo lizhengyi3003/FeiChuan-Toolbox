@@ -29,6 +29,7 @@ public sealed class LiveMonitor : IDisposable
     private long _dropped;
     private long _missedGapAlerts;
     private int _pendingGapAlerts;
+    private bool _gapFlushIncomplete;
     private long _lastChange;
     private long _lastScan;
     private string _registryHash = "";
@@ -301,30 +302,37 @@ public sealed class LiveMonitor : IDisposable
 
     private async Task RecordEvents()
     {
-        // Keep one in-flight batch in addition to the bounded channel. Retry only the
-        // unfinished step, so persisted alerts are never incremented again by a retry.
+        // Drain a previous process's committed batch even when no new event arrives.
+        if (!await FlushPendingGaps()) { CountUnwritten(0); return; }
         while (await _events.Reader.WaitToReadAsync())
         {
             var batch = new List<ObservedEvent>();
-            while (batch.Count < 300 && _events.Reader.TryRead(out var item)) batch.Add(item);
-            var gaps = batch.Where(x => x.Kind == "监测缺口").ToList();
-            Volatile.Write(ref _pendingGapAlerts, gaps.Count);
-            if (!await PersistUntilStopped(() => _store.AddEvents(batch), "运行事件保存"))
+            while (batch.Count < ToolboxStore.EventBatchLimit && _events.Reader.TryRead(out var item)) batch.Add(item);
+            int gaps = batch.Count(x => x.Kind == "监测缺口");
+            Volatile.Write(ref _pendingGapAlerts, gaps);
+            if (!await PersistUntilStopped(() =>
+            {
+                // Another process can exit with a full queue between our own batches.
+                if (gaps > 0) _store.FlushMonitorGaps();
+                _store.AddMonitorEvents(batch);
+            }, "运行事件保存"))
             {
                 CountUnwritten(batch.Count);
                 return;
             }
-            foreach (var gap in gaps)
-            {
-                if (!await PersistUntilStopped(() => _store.SaveMonitorGap(gap), "监测缺口告警保存"))
-                {
-                    CountUnwritten(0);
-                    return;
-                }
-                Interlocked.Decrement(ref _pendingGapAlerts);
-            }
+            if (gaps > 0 && !await FlushPendingGaps()) { CountUnwritten(0); return; }
             if (!_stopping) await Task.Delay(250);
         }
+    }
+
+    private async Task<bool> FlushPendingGaps()
+    {
+        bool complete = await PersistUntilStopped(() => _store.FlushMonitorGaps(
+            remaining => Volatile.Write(ref _pendingGapAlerts, remaining)), "监测缺口告警保存");
+        // Persisted outbox items are recoverable, not lost in-memory notifications.
+        Volatile.Write(ref _pendingGapAlerts, 0);
+        _gapFlushIncomplete = !complete;
+        return complete;
     }
 
     private async Task<bool> PersistUntilStopped(Action write, string operation)
@@ -405,6 +413,8 @@ public sealed class LiveMonitor : IDisposable
         long alerts = Interlocked.Read(ref _missedGapAlerts);
         string? loss = events == 0 && alerts == 0 ? null : $"本次监测未保存事件 {events} 条，未保存监测缺口告警 {alerts} 条。";
         if (loss is not null) ReportBacklog("停止监测时的未保存记录", loss);
+        string deferred = _gapFlushIncomplete ? "监测缺口告警处理未完成，下次启动时重试已入库的待写记录。" : "";
+        if (_gapFlushIncomplete) ReportBacklog("停止监测时的待写告警", deferred);
         // Service-initiated scans can run outside the monitor's own task list.
         await _scanGate.WaitAsync().ConfigureAwait(false);
         try
@@ -417,7 +427,7 @@ public sealed class LiveMonitor : IDisposable
                 _registryWatches.Clear();
             }
             _stop.Dispose();
-            State = loss is null ? "已停止" : "已停止。" + loss;
+            State = loss is null && !_gapFlushIncomplete ? "已停止" : "已停止。" + loss + deferred;
         }
         finally { _scanGate.Release(); }
     }

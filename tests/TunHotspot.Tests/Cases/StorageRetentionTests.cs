@@ -12,6 +12,7 @@ internal static class StorageRetentionTests
             CheckEvents(store, check);
             await CheckScheduling(store, check);
             await CheckEventWriter(Path.Combine(root.FullName, "writer"), check);
+            await CheckGapRecovery(Path.Combine(root.FullName, "recovery"), check);
             CheckBackups(new ToolboxStore(Path.Combine(root.FullName, "upgrade")), check);
             CheckUpgradeEntry(Path.Combine(root.FullName, "upgrade-entry"), check);
             CheckDiagnostics(Path.Combine(root.FullName, "logs"), check);
@@ -277,6 +278,143 @@ internal static class StorageRetentionTests
         finally { Directory.Delete(fallback, true); }
     }
 
+    public static async Task RunMonitorChecks(Action<bool, string> check)
+    {
+        var root = Directory.CreateTempSubdirectory("TunHotspot-monitor-");
+        try
+        {
+            CheckEvents(new ToolboxStore(Path.Combine(root.FullName, "events")), check);
+            await CheckGapRecovery(Path.Combine(root.FullName, "recovery"), check);
+            await CheckEventWriter(Path.Combine(root.FullName, "writer"), check);
+        }
+        finally { root.Delete(true); }
+    }
+
+    private static async Task CheckProducerExit(Action<bool, string> check)
+    {
+        string eventId = Guid.NewGuid().ToString("N");
+        string root = Path.Combine(Path.GetTempPath(), "TunHotspot-gap-" + eventId);
+        if (Directory.Exists(root)) throw new IOException("测试目录已存在。");
+        Directory.CreateDirectory(root);
+        try
+        {
+            _ = new ToolboxStore(root);
+            var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = false, CreateNoWindow = true
+            };
+            if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                start.ArgumentList.Add(typeof(StorageRetentionTests).Assembly.Location);
+            start.ArgumentList.Add("--monitor-gap-commit");
+            start.ArgumentList.Add(eventId);
+            using var child = System.Diagnostics.Process.Start(start) ?? throw new IOException("无法启动隔离测试。");
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            var reopened = new ToolboxStore(root, verifyIntegrity: true);
+            using var db = Open(Path.Combine(root, "toolbox.db"));
+            check(child.ExitCode == 42 && reopened.Events().Single().Id == eventId && reopened.Alerts.Count == 0 &&
+                Scalar(db, "SELECT COUNT(*) FROM monitor_gap_outbox") == 1,
+                "独立写入进程在事件提交后退出，重开可见唯一事件及一条待写告警");
+            using var writer = new LiveMonitor(reopened, "fixture");
+            writer.StartEventWriter();
+            await writer.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            check(reopened.Alerts is [{ Count: 1, Actual: "restart" }] && reopened.Events().Single().Id == eventId &&
+                Scalar(db, "SELECT COUNT(*) FROM monitor_gap_outbox") == 0,
+                "独立进程退出后由下一写入者自动完成告警，不重不漏");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task CheckGapRecovery(string root, Action<bool, string> check)
+    {
+        await CheckProducerExit(check);
+        Directory.CreateDirectory(Path.Combine(root, "diagnostics"));
+        string path = Path.Combine(root, "toolbox.db");
+        var store = new ToolboxStore(root);
+        void Execute(string sql)
+        {
+            using var db = Open(path);
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+        long Pending()
+        {
+            using var db = Open(path);
+            return Scalar(db, "SELECT COUNT(*) FROM monitor_gap_outbox");
+        }
+        static ObservedEvent Gap() => new() { Kind = "监测缺口", Name = "fixture", Detail = "restart" };
+        async Task Restart()
+        {
+            store = new ToolboxStore(root, verifyIntegrity: true);
+            using var monitor = new LiveMonitor(store, "fixture");
+            monitor.StartEventWriter();
+            await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(12));
+            check(monitor.State == "已停止", "重开临时数据库并排空遗留待写项，无需新事件");
+        }
+        var gap = Gap();
+        Execute("""
+            CREATE TRIGGER fail_enqueue BEFORE INSERT ON monitor_gap_outbox
+            BEGIN SELECT RAISE(ABORT,'synthetic enqueue failure'); END;
+            """);
+        try { store.AddMonitorEvents([gap]); throw new Exception("待写入队失败未中止事务"); }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+        {
+            check(store.Events().Count == 0 && store.Alerts.Count == 0 && Pending() == 0,
+                "事件插入后待写记录失败，整个事务撤回");
+        }
+        Execute("DROP TRIGGER fail_enqueue");
+        // End the producer's lifetime after the first commit, before any alert operation.
+        store.AddMonitorEvents([gap, gap]);
+        check(store.Events().Single().Id == gap.Id && Pending() == 1 && store.Alerts.Count == 0,
+            "同一事件只提交一次，事件和待写告警同时落盘");
+        await Restart();
+        check(store.Events().Single().Id == gap.Id && store.Alerts is [{ Count: 1 }] && Pending() == 0,
+            "在两次事务间中断，重开后事件和告警各一条");
+        store.AddMonitorEvents([gap]);
+        await Restart();
+        check(store.Events().Count == 1 && store.Alerts is [{ Count: 1 }] && Pending() == 0,
+            "重复投递及再次重启不会重复累加");
+
+        var later = Gap();
+        store.AddMonitorEvents([later]);
+        Execute("""
+            CREATE TRIGGER fail_ack BEFORE DELETE ON monitor_gap_outbox
+            BEGIN SELECT RAISE(ABORT,'synthetic acknowledgement failure'); END;
+            """);
+        try { store.FlushMonitorGaps(); throw new Exception("确认失败未中止事务"); }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+        {
+            check(store.Alerts is [{ Count: 1 }] && Pending() == 1 && store.Events().Count == 2,
+                "告警累加后确认失败，计数回滚且待写记录仍在");
+        }
+        Execute("DROP TRIGGER fail_ack");
+        await Restart();
+        check(store.Alerts is [{ Count: 2 }] && Pending() == 0 && store.Events().Count == 2,
+            "确认失败后重开，两个不同事件仅累计两次");
+        store.AddEvents([Gap()]);
+        check(Pending() == 0 && store.Alerts is [{ Count: 2 }], "普通同步入口不重复派生本地告警");
+
+        var expired = Gap();
+        expired.Time = DateTimeOffset.UtcNow.AddDays(-10);
+        store.AddMonitorEvents([expired]);
+        store.MaintainEvents(ToolboxStore.EventCapacityBytes, default);
+        check(store.Events().All(x => x.Id != expired.Id) && Pending() == 1, "事件过期不删除尚未处理的告警");
+        await Restart();
+        check(store.Alerts is [{ Count: 3 }] && Pending() == 0, "独立待写记录在事件过期后仍可恢复");
+        var full = Enumerable.Range(0, ToolboxStore.EventBatchLimit).Select(_ => Gap()).ToArray();
+        store.AddMonitorEvents(full);
+        try { new ToolboxStore(root).AddMonitorEvents([Gap()]); throw new Exception("共享队列超限"); }
+        catch (IOException)
+        {
+            check(Pending() == ToolboxStore.EventBatchLimit && store.Events().Count == 3 + full.Length,
+                "共享待写记录限一批，第二写者超出上限时不留下孤立事件");
+        }
+        await Task.WhenAll(Task.Run(() => new ToolboxStore(root).FlushMonitorGaps()),
+            Task.Run(() => new ToolboxStore(root).FlushMonitorGaps()));
+        check(Pending() == 0 && store.Alerts.Single().Count == 3 + full.Length,
+            "两个恢复者并发消费同一批，告警不重不漏");
+    }
+
     private static async Task CheckEventWriter(string root, Action<bool, string> check)
     {
         Directory.CreateDirectory(Path.Combine(root, "diagnostics"));
@@ -341,9 +479,10 @@ internal static class StorageRetentionTests
             monitor.StartEventWriter();
             await Until(() => log.Recent().Count(x => x.Operation == "监测缺口告警保存暂时受阻") == 2);
             await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            check(monitor.State.Contains("事件 0 条，未保存监测缺口告警 1 条") &&
-                log.Recent().Any(x => x.Operation == "停止监测时的未保存记录" && monitor.State.Contains(x.Details)),
-                "仅告警未能落盘时单独报告一条遗漏，不误计原事件");
+            check(monitor.State.Contains("下次启动时重试") && !monitor.State.Contains("未保存事件") &&
+                Scalar(db, "SELECT COUNT(*) FROM monitor_gap_outbox") == 1 &&
+                log.Recent().Any(x => x.Operation == "停止监测时的待写告警" && monitor.State.Contains(x.Details)),
+                "告警暂不可写时保留持久待写项，停机提示重试且不误报丢失");
         }
         command.CommandText = "DROP TRIGGER block_alert";
         command.ExecuteNonQuery();
@@ -353,6 +492,8 @@ internal static class StorageRetentionTests
             monitor.StartEventWriter();
             await monitor.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
             check(store.Events().Count == 308 && monitor.State == "已停止", "正常停机排空超过单批容量的事件");
+            check(store.Alerts.Single(x => x.Actual == "unavailable").Count == 1 &&
+                Scalar(db, "SELECT COUNT(*) FROM monitor_gap_outbox") == 0, "重启后恢复停机时未能处理的告警");
         }
     }
 

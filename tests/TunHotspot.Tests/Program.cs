@@ -22,6 +22,23 @@ if(args.Length==2&&args[0]=="--verify-database"){_=new ToolboxStore(args[1],true
 int passed=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);passed++;Console.WriteLine("PASS "+message);}
 void Rejected(Action action,string message){try{action();}catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){Check(true,message);return;}throw new Exception("未拒绝："+message);}
+if (args is ["--monitor-gap-commit", var eventId] && Guid.TryParseExact(eventId, "N", out _))
+{
+    // This fixture opens only the test parent's dedicated temporary database.
+    string path = Path.Combine(Path.GetTempPath(), "TunHotspot-gap-" + eventId);
+    if (!File.Exists(Path.Combine(path, "toolbox.db")) ||
+        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException();
+    var gap = new ObservedEvent { Id = eventId, Kind = "监测缺口", Name = "fixture", Detail = "restart" };
+    new ToolboxStore(path).AddMonitorEvents([gap, gap]);
+    Environment.Exit(42); // Between the durable event commit and alert delivery.
+    return;
+}
+if (args is ["--monitor-atomic"])
+{
+    await StorageRetentionTests.RunMonitorChecks(Check);
+    Console.WriteLine($"PASS {passed} monitor persistence checks");
+    return;
+}
 if (args is ["--storage-retention"])
 {
     await StorageRetentionTests.Run(Check);
