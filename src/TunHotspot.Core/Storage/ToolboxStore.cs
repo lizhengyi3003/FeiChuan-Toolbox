@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
 using SQLitePCL;
 using System.Text.RegularExpressions;
 
@@ -188,6 +189,123 @@ public sealed class ToolboxStore
             finally { gate.ReleaseMutex(); }
         }
     }
+    // Before-update recovery is independent of manual backups and snapshot history.
+    // Retain the current verified point even if that one file exceeds the total budget.
+    private const long UpdateBackupBudget = 1L << 30;
+    private const int UpdateBackupCount = 2;
+    private static readonly Regex UpdateBackupName = new(
+        @"^before-update-[0-9]{8}-[0-9]{6}-(?:[a-f0-9]{32}|(?<generation>[a-f0-9]{32})-(?<digest>[A-F0-9]{64}))\.db\z",
+        RegexOptions.CultureInvariant);
+
+    public string CreateUpdateBackup(string version) => CreateUpdateBackup(version, UpdateBackupBudget);
+
+    internal string CreateUpdateBackup(string version, long budget)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budget);
+        string sourcePath = Path.Combine(Root, "toolbox.db");
+        KumiryoPrivateFiles.NoLinks(sourcePath);
+        KumiryoPrivateFiles.NoLinks(MaintenanceFile(Root));
+        using var lease = new FileStream(MaintenanceFile(Root), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        // The installer has stopped its service. Refuse concurrent writers and side journals:
+        // the hash must name exactly the source generation that SQLite copies.
+        using var original = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (HasSidecar(sourcePath)) throw new IOException("升级前仍有数据库旁日志，已保留原件并停止备份。");
+        string generation = Contract.Hash(version + "\n" + Convert.ToHexString(SHA256.HashData(original)))[..32];
+        var candidates = new DirectoryInfo(Root).EnumerateFiles("before-update-*.db")
+            .Where(file => UpdateBackupName.IsMatch(file.Name) && (file.Attributes & FileAttributes.ReparsePoint) == 0)
+            .OrderByDescending(file => file.LastWriteTimeUtc).ThenByDescending(file => file.Name, StringComparer.Ordinal).ToList();
+        var existing = candidates.FirstOrDefault(file =>
+            UpdateBackupName.Match(file.Name).Groups["generation"].Value == generation && ValidUpdateBackup(file));
+        if (existing is not null)
+        {
+            RotateUpdateBackups(existing, candidates, budget);
+            return existing.FullName;
+        }
+
+        long free = new DriveInfo(Path.GetPathRoot(Root)!).AvailableFreeSpace;
+        if (free - original.Length < 64L * 1024 * 1024)
+            throw new IOException("可用空间不足以安全建立升级前备份，已保留原数据库与已有恢复点。");
+
+        string partial = Path.Combine(Root, $"before-update-{Guid.NewGuid():N}.partial");
+        using (new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        try
+        {
+            using (var source = OpenBackupFile(sourcePath, SqliteOpenMode.ReadOnly))
+            using (var target = OpenBackupFile(partial, SqliteOpenMode.ReadWrite))
+                source.BackupDatabase(target);
+
+            if (!ValidUpdateBackup(new FileInfo(partial)))
+                throw new InvalidDataException("升级前备份未通过数据库完整性或版本校验，保留已有恢复点。");
+            string digest = FileDigest(partial);
+            string path = Path.Combine(Root, $"before-update-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{generation}-{digest}.db");
+            File.Move(partial, path);
+            RotateUpdateBackups(new FileInfo(path), candidates, budget);
+            return path;
+        }
+        finally
+        {
+            if (File.Exists(partial)) File.Delete(partial);
+        }
+    }
+
+    private static SqliteConnection OpenBackupFile(string path, SqliteOpenMode mode)
+    {
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = mode, Pooling = false }.ToString());
+        try { db.Open(); return db; }
+        catch { db.Dispose(); throw; }
+    }
+
+    private static bool HasSidecar(string path) =>
+        File.Exists(path + "-journal") || File.Exists(path + "-wal") || File.Exists(path + "-shm");
+
+    private static string FileDigest(string path)
+    {
+        using var file = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(file));
+    }
+
+    private static bool ValidUpdateBackup(FileInfo file)
+    {
+        try
+        {
+            KumiryoPrivateFiles.NoLinks(file.FullName);
+            if (HasSidecar(file.FullName) || file.Length == 0) return false;
+            var digest = UpdateBackupName.Match(file.Name).Groups["digest"];
+            if (digest.Success && FileDigest(file.FullName) != digest.Value) return false;
+            using var db = OpenBackupFile(file.FullName, SqliteOpenMode.ReadOnly);
+            using var check = db.CreateCommand();
+            check.CommandText = "PRAGMA integrity_check";
+            if (check.ExecuteScalar() as string != "ok") return false;
+            check.CommandText = "SELECT value FROM metadata WHERE key='schema'";
+            return check.ExecuteScalar() as string == Contract.Encode("1");
+        }
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private void RotateUpdateBackups(FileInfo current, List<FileInfo> candidates, long budget)
+    {
+        long remaining = budget - current.Length;
+        int slots = UpdateBackupCount - 1;
+        foreach (var prior in candidates)
+        {
+            if (prior.FullName.Equals(current.FullName, StringComparison.OrdinalIgnoreCase)) continue;
+            // Do not treat unknown or damaged files as disposable recovery points.
+            if (!ValidUpdateBackup(prior)) continue;
+            if (slots > 0 && prior.Length <= remaining)
+            {
+                remaining -= prior.Length;
+                slots--;
+                continue;
+            }
+            try { KumiryoPrivateFiles.NoLinks(prior.FullName); prior.Delete(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                new DiagnosticLog(Root).Record("清理旧的升级前数据库备份", ex);
+            }
+        }
+    }
+
     private static void CopyBackupPages(SqliteConnection source, SqliteConnection backup, CancellationToken cancellationToken)
     {
         using var copy = raw.sqlite3_backup_init(backup.Handle!, "main", source.Handle!, "main");

@@ -11,6 +11,7 @@ internal static class StorageRetentionTests
             var store = new ToolboxStore(Path.Combine(root.FullName, "events"));
             CheckEvents(store, check);
             await CheckScheduling(store, check);
+            CheckBackups(new ToolboxStore(Path.Combine(root.FullName, "upgrade")), check);
         }
         finally { root.Delete(true); }
     }
@@ -88,6 +89,48 @@ internal static class StorageRetentionTests
         store.AddEvents([new() { Detail = new string('x', 5000) }], budget);
         check(store.Events().Any(x => x.Id == "new-749") && store.Get<string>("eventRetention")!.Contains("超限事件 1"),
             "超大单条不挤掉最新有效事件且有丢弃提示");
+    }
+
+    private static void CheckBackups(ToolboxStore store, Action<bool, string> check)
+    {
+        string[] Copies() => Directory.GetFiles(store.Root, "before-update-*.db");
+        store.Set("source", 1);
+        string first = store.CreateUpdateBackup("1.0");
+        check(first == new ToolboxStore(store.Root).CreateUpdateBackup("1.0") && Copies().Length == 1,
+            "相同数据库内容与组件版本即使重新打开也复用核验备份");
+        using (var db = Open(first))
+            check(Scalar(db, "SELECT CAST(value AS INTEGER) FROM metadata WHERE key='source'") == 1,
+                "升级前恢复点可独立读回原数据");
+        string second = store.CreateUpdateBackup("2.0");
+        check(first != second && Copies().Length == 2, "不同目标版本独立备份，保留上个恢复点");
+        File.SetLastWriteTimeUtc(first, DateTime.UtcNow.AddHours(-1));
+        store.Set("source", 2);
+        string third = store.CreateUpdateBackup("2.0");
+        check(third != second && Copies().Length == 2 && !File.Exists(first) && File.Exists(second),
+            "源库变化后建立新恢复点并按数量淘汰最早副本");
+        string own = Path.Combine(store.Root, "before-update-local.db");
+        File.WriteAllText(own, "not a backup");
+        string manual = Path.Combine(Directory.CreateDirectory(Path.Combine(store.Root, "database-backups")).FullName, "toolbox-manual.db");
+        File.Copy(second, manual);
+        string legacy = Path.Combine(store.Root, $"before-update-20261201-123456-{Guid.NewGuid():N}.db");
+        File.Copy(second, legacy);
+        store.CreateUpdateBackup("2.0", 1);
+        check(File.Exists(third) && !File.Exists(second) && !File.Exists(legacy) && File.Exists(own) && File.Exists(manual),
+            "单份超出预算保留最新核验恢复点，旧格式按预算轮转，手动与未知文件不动");
+        var before = File.ReadAllBytes(third);
+        using (var writer = Open(Path.Combine(store.Root, "toolbox.db")))
+        {
+            using var tx = writer.BeginTransaction();
+            try { store.CreateUpdateBackup("3.0"); throw new Exception("并发写入时不应备份"); }
+            catch (IOException) { check(File.Exists(third), "并发写入阻止备份，不删除已有恢复点"); }
+        }
+        store.Set("schema", "invalid");
+        try { store.CreateUpdateBackup("3.0"); throw new Exception("无效备份被提升"); }
+        catch (InvalidDataException)
+        {
+            check(before.SequenceEqual(File.ReadAllBytes(third)) && !Directory.EnumerateFiles(store.Root, "*.partial*").Any() &&
+                Copies().Length == 2, "新副本校验失败，临时文件清除，最后恢复点内容逐字节不变");
+        }
     }
 
     private static async Task CheckScheduling(ToolboxStore store, Action<bool, string> check)
