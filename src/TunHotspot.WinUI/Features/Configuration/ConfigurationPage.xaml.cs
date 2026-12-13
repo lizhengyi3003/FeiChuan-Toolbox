@@ -18,7 +18,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private readonly DispatcherTimer _poll = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly CancellationTokenSource _lifetimeStop = new();
     private readonly List<Button> _actions = [];
-    private readonly Button _apply, _restore, _recover, _exportLog, _install, _previewAction;
+    private readonly Button _apply, _restore, _recover, _confirmDns, _exportLog, _install, _previewAction;
     private KumiryoTemplate _template;
     private string _serializedTemplateJson = "";
     private KumiryoTarget? _target;
@@ -31,6 +31,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private Process? _worker;
     private DateTimeOffset _launchTime;
     private bool _busy, _loaded, _disposed, _customTarget, _actionRunning;
+    private bool _historyBlocked;
     private string _qaScenario = "current";
     private sealed record Row(string Title, string Detail);
     private sealed record HistoryRow(KumiryoReport Report)
@@ -73,6 +74,8 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         TemplateActionHost.Content = templateButtons;
         ActionHost.Content = buttons;
         var historyActions = new FlowPanel();
+        _confirmDns = Add(historyActions, "确认保留当前 DNS", "Configuration.ConfirmDns", ConfirmCurrentDns);
+        _confirmDns.Visibility = Visibility.Collapsed;
         _restore = Add(historyActions, "恢复所选备份", "Configuration.Restore", Restore);
         _recover = Add(historyActions, "恢复中断操作", "Configuration.Recover", Recover);
         _exportLog = Add(historyActions, "导出脱敏日志", "Configuration.ExportLog", ExportLog);
@@ -100,10 +103,15 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             await Check();
             if (_disposed) return;
             RefreshHistory();
-            if (!_qa && KumiryoConfiguration.History().FirstOrDefault(x => !x.Finished) is KumiryoReport pending)
+            if (!_qa && KumiryoConfiguration.PendingOperation() is KumiryoReport pending)
             {
+                if (pending.NeedsDnsReview)
+                {
+                    Tell(pending.Phase, KumiryoConfiguration.DnsReviewPrompt, InfoBarSeverity.Warning);
+                    return;
+                }
                 _job = pending.Id;
-                if (KumiryoConfiguration.WorkerAlive(pending)) { SetBusy(true); _poll.Start(); }
+                if (!pending.Finished && KumiryoConfiguration.WorkerAlive(pending)) { SetBusy(true); _poll.Start(); }
                 else Tell("发现中断的操作", "请在下方选择该记录并恢复；新注入会等待这条记录处理完毕。", InfoBarSeverity.Warning);
             }
             else if (!_qa && _target is not null && KumiryoInstaller.ShouldOffer(_target))
@@ -200,9 +208,10 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task OfferInstallation()
     {
         if (_qa || _busy || _disposed || _target is null || !KumiryoInstaller.ShouldOffer(_target)) return;
-        if (KumiryoConfiguration.History().Any(x => !x.Finished || x.BackupReady && x.WriteStarted && !x.Success && !x.Restored))
+        if (KumiryoConfiguration.PendingOperation() is { } pending)
         {
-            Tell("已有配置操作待处理", "请先完成或恢复之前的配置操作，再安装或升级 Kumiryo。", InfoBarSeverity.Warning);
+            Tell("已有配置操作待处理", pending.NeedsDnsReview ? KumiryoConfiguration.DnsReviewPrompt :
+                "请先完成或恢复之前的配置操作，再安装或升级 Kumiryo。", InfoBarSeverity.Warning);
             return;
         }
         SetBusy(true);
@@ -422,11 +431,15 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         if (_disposed) return;
         foreach (var button in _actions) button.IsEnabled = !_busy && !_actionRunning && !_qa;
         _previewAction.IsEnabled = !_busy && !_actionRunning;
-        _apply.IsEnabled = !_qa && !_busy && !_actionRunning && (_preview?.CanApply == true || _preview is { NeedsAdministrator: true } && UseAdministrator.IsChecked == true && _preview.Blocks.Count == 0);
+        _install.IsEnabled = !_qa && !_busy && !_actionRunning && !_historyBlocked;
+        _apply.IsEnabled = !_qa && !_busy && !_actionRunning && !_historyBlocked && (_preview?.CanApply == true || _preview is { NeedsAdministrator: true } && UseAdministrator.IsChecked == true && _preview.Blocks.Count == 0);
         UseAdministrator.IsEnabled = !_busy && !_actionRunning && !_qa;
         var selected = (OperationHistory.SelectedItem as HistoryRow)?.Report;
         _restore.IsEnabled = !_qa && !_busy && !_actionRunning && selected is { BackupReady: true, Written: true, Restored: false } && selected.Finished;
-        _recover.IsEnabled = !_qa && !_busy && !_actionRunning && selected is not null && !KumiryoConfiguration.WorkerAlive(selected) && (!selected.Finished || selected.BackupReady && selected.WriteStarted && !selected.Restored && !selected.Success);
+        _confirmDns.Visibility = selected?.NeedsDnsReview == true ? Visibility.Visible : Visibility.Collapsed;
+        _confirmDns.IsEnabled = !_qa && !_busy && !_actionRunning && selected?.NeedsDnsReview == true;
+        _recover.IsEnabled = !_qa && !_busy && !_actionRunning && selected is { BlocksNextOperation: true, NeedsDnsReview: false } &&
+            !KumiryoConfiguration.WorkerAlive(selected);
         _exportLog.IsEnabled = !_qa && !_actionRunning && selected is not null;
     }
     private void ShowChecks(IEnumerable<KumiryoCheck> checks)
@@ -477,6 +490,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private void RefreshHistory(string? selectedId = null)
     {
         var rows = _qa ? new List<HistoryRow>() : KumiryoConfiguration.History().Select(x => new HistoryRow(x)).ToList();
+        _historyBlocked = rows.Any(row => row.Report.BlocksNextOperation);
         string? previous = selectedId ?? (OperationHistory.SelectedItem as HistoryRow)?.Report.Id;
         OperationHistory.ItemsSource = rows; OperationHistory.SelectedItem = rows.FirstOrDefault(x => x.Report.Id == previous) ?? rows.FirstOrDefault(); UpdateButtons();
     }
@@ -486,6 +500,26 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     {
         HistorySummary.Text = $"{report.Summary}\n执行权限：{report.ExecutionPrivilege}；本次所选模板声明字段或恢复范围：{(report.FileComplete ? "已核验" : "未完成或已撤回")}；运行状态核验：{(report.RuntimeComplete ? "已确认" : "仍有待核对项")}；原设置恢复：{(report.Restored ? "已核验" : "未执行或未完成")}。\n初始原件备份：{(report.InitialBackupReady ? "已建立并校验" : "未完成或旧记录未区分")}；写入恢复备份：{(report.BackupReady ? "已建立并校验" : "尚未进入写入准备")}。\n客户端退出：{report.ClientExitMethod}；界面兜底已授权：{report.UiStopFallbackAllowed}；实际使用：{report.UiStopFallbackUsed}。";
         LogItems.ItemsSource = report.Events.Select(x => $"{x.Time.ToLocalTime():HH:mm:ss} · {x.Phase}\n{x.Detail}").ToList();
+    }
+    private async Task ConfirmCurrentDns()
+    {
+        if (_qa || OperationHistory.SelectedItem is not HistoryRow { Report.NeedsDnsReview: true } row) return;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "保留客户端当前的 DNS 选择？",
+            Content = "请先在 Kumiryo 核对当前 DNS。确认后仅关闭这条待核对记录，允许再次应用或安装。不会改写设置、重启客户端或删除备份。原操作仍标记为未完整核验。",
+            PrimaryButtonText = "确认保留", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || _disposed) return;
+        try { KumiryoConfiguration.ConfirmCurrentDns(row.Report.Id, row.Report.Updated); }
+        finally { RefreshHistory(row.Report.Id); }
+        _preview = null;
+        DifferenceItems.ItemsSource = null;
+        BlockingReasons.Text = "";
+        ShowChecks([]);
+        StatusTitle.Text = "请重新预览";
+        StatusDetail.Text = "当前 DNS 选择已确认，旧预览已失效。";
+        Tell("已确认保留当前 DNS", "本次只更新了操作记录，应用前请重新预览。", InfoBarSeverity.Informational);
     }
     private async Task Restore()
     {

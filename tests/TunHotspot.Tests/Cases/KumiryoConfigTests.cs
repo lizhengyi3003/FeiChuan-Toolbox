@@ -129,6 +129,7 @@ internal static class KumiryoConfigTests
                 File.WriteAllText(target.Preferences, after.ToJsonString());
                 return id;
             }
+            await CheckDnsReview(target, template, before, fake, runner, check);
             string written = PersistLegacy(false);
             Reject(() => KumiryoConfiguration.ReadOperation(written), check, "历史 DNS 空节点不能用于新的应用操作");
             check(KumiryoConfiguration.ReadOperation(written, recovery: true).Id == written, "旧请求通过恢复专用结构检查");
@@ -188,6 +189,72 @@ internal static class KumiryoConfigTests
             KumiryoConfiguration.FixtureRoot.Value = previous;
             fixture.Delete(true);
         }
+    }
+
+    private static async Task CheckDnsReview(KumiryoTarget target, KumiryoTemplate template, JsonObject before,
+        FakeClient fake, KumiryoJobRunner runner, Action<bool, string> check)
+    {
+        KumiryoPreview Preview() => new()
+        {
+            Target = target, TemplateHash = KumiryoConfigPlan.TemplateHash(template),
+            FileHash = Contract.Hash(File.ReadAllText(target.Preferences))
+        };
+        string Save(KumiryoOperation operation)
+        {
+            Directory.CreateDirectory(KumiryoConfiguration.JobFolder(operation.Id));
+            return KumiryoConfiguration.SaveOperation(operation);
+        }
+        bool KeepsB() => JsonNode.DeepEquals(KumiryoConfigPlan.Settings(
+            KumiryoConfigPlan.ReadPreferences(File.ReadAllText(target.Preferences)))["patchClashConfig"]!["dns"]!["nameserver"],
+            new JsonArray("192.0.2.20"));
+        async Task<KumiryoReport> Drift()
+        {
+            File.WriteAllText(target.Preferences, before.ToJsonString());
+            fake.ChangeDnsAtNextStart = true;
+            string id = Save(KumiryoConfiguration.PrepareOperation(Preview(), template));
+            int exit = await runner.Run(id);
+            var report = KumiryoConfiguration.ReadReport(id)!;
+            check(exit == 1 && report.NeedsDnsReview && KeepsB() && KumiryoConfiguration.PendingOperation()?.Id == id,
+                "DNS 从 A 变为 B 后保留 B，历史记录阻止继续应用和安装");
+            return report;
+        }
+        var pending = await Drift();
+        for (int i = 0; i < 31; i++)
+        {
+            var newer = new KumiryoReport { Id = Guid.NewGuid().ToString("N"), Finished = true };
+            Directory.CreateDirectory(KumiryoConfiguration.JobFolder(newer.Id));
+            KumiryoConfiguration.Save(newer);
+        }
+        check(KumiryoConfiguration.History().First().Id == pending.Id, "较早的待核对操作在历史记录上限内可见");
+        Reject(() => KumiryoConfiguration.Create(Preview(), template), check, "未作决定前拒绝创建新应用请求");
+        Reject(() => KumiryoConfiguration.ConfirmCurrentDns(pending.Id, pending.Updated.AddSeconds(-1)), check,
+            "过期确认不能解锁待核对记录");
+        int stops = fake.Stops;
+        try { await runner.Recover(pending.Id); throw new Exception("意外接受已结束的 DNS 操作"); }
+        catch (InvalidOperationException) { check(fake.Stops == stops && KeepsB(), "中断恢复入口不会回写待核对的 DNS"); }
+        var bytes = File.ReadAllBytes(target.Preferences);
+        string backup = Path.Combine(KumiryoConfiguration.JobFolder(pending.Id), "before.dpapi");
+        var originalBackup = File.ReadAllBytes(backup);
+        KumiryoConfiguration.ConfirmCurrentDns(pending.Id, pending.Updated);
+        var accepted = KumiryoConfiguration.ReadReport(pending.Id)!;
+        check(!accepted.BlocksNextOperation && !accepted.NeedsDnsReview && !accepted.Success && !accepted.FileComplete &&
+            !accepted.RuntimeComplete && !accepted.Restored && KumiryoConfiguration.PendingOperation() is null &&
+            fake.Stops == stops && bytes.SequenceEqual(File.ReadAllBytes(target.Preferences)) &&
+            originalBackup.SequenceEqual(File.ReadAllBytes(backup)), "确认只记录决定，未改配置和备份，未伪造核验成功");
+        Reject(() => KumiryoConfiguration.ConfirmCurrentDns(pending.Id, accepted.Updated), check, "已确认的记录不能重复确认");
+        string next = Save(KumiryoConfiguration.PrepareOperation(Preview(), template));
+        Reject(() => KumiryoConfiguration.ConfirmCurrentDns(next, KumiryoConfiguration.ReadReport(next)!.Updated), check,
+            "普通未完成操作不能经 DNS 确认解锁");
+        check(await runner.Run(next) == 0 && KeepsB(), "确认并重新预览后允许继续，保留 B");
+
+        var second = await Drift();
+        string restore = Save(KumiryoConfiguration.PrepareRestore(second.Id, false,
+            t => KumiryoConfiguration.ValidateTarget(t, executable: false)));
+        check(await runner.Run(restore) == 0 && KumiryoConfiguration.ReadReport(second.Id)!.Restored &&
+            KumiryoConfiguration.PendingOperation() is null && KeepsB() &&
+            KumiryoConfigPlan.Settings(KumiryoConfigPlan.ReadPreferences(File.ReadAllText(target.Preferences)))
+                ["patchClashConfig"]!["mixed-port"]!.GetValue<int>() == 17890,
+            "手动恢复仅撤回原变更，保留后来选择的 B 并解除阻塞");
     }
 
     public static async Task Run(string testRoot, Action<bool, string> check)

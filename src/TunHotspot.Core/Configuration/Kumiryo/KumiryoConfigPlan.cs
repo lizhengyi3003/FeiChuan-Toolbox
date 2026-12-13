@@ -63,6 +63,19 @@ public sealed class KumiryoReport
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public string Phase { get; set; } = "等待执行";
     public int Progress { get; set; }
+    internal const string DnsReviewPhase = "DNS 选择待核对";
+    internal const string DnsAcceptedPhase = "已确认保留当前 DNS";
+    private bool IsDnsReview => Finished && Written && BackupReady && WriteStarted && !Restored &&
+        !Success && !FileComplete && !RuntimeComplete &&
+        Checks.Any(x => x is { Name: "DNS 选择保留", State: "待核对" });
+
+    // Use the existing phase and audit trail so older reports stay readable.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool NeedsDnsReview => IsDnsReview && Phase == DnsReviewPhase;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool BlocksNextOperation => !Finished || BackupReady && WriteStarted && !Success && !Restored &&
+        !(IsDnsReview && Phase == DnsAcceptedPhase && Events.Any(x => x.Phase == DnsAcceptedPhase));
+
     public bool Finished { get; set; }
     public bool Success { get; set; }
     public bool FileComplete { get; set; }

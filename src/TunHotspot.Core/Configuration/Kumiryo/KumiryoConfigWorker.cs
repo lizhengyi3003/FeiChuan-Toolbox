@@ -43,13 +43,6 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
         report.Events.Add(new(DateTimeOffset.UtcNow, phase, detail)); KumiryoConfiguration.Save(report);
         new DiagnosticLog(KumiryoConfiguration.FixtureRoot.Value ?? DataPaths.UserRoot).Event("配置迁移","信息",phase,$"操作 {report.Id} · {progress}% · {detail}");
     }
-    private static FileStream Lock(KumiryoTarget target)
-    {
-        KumiryoPrivateFiles.Directory(KumiryoConfiguration.Root);
-        string path = Path.Combine(KumiryoConfiguration.Root, Contract.Hash(Path.GetFullPath(target.Preferences).ToLowerInvariant()) + ".lock");
-        KumiryoPrivateFiles.NoLinks(path);
-        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-    }
     public async Task<int> Run(string id)
     {
         var op = KumiryoConfiguration.ReadOperation(id); var report = KumiryoConfiguration.ReadReport(id) ?? new() { Id = id };
@@ -57,7 +50,7 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
         FileStream? guard = null;
         try
         {
-            guard = Lock(op.Target);
+            guard = KumiryoConfiguration.LockTarget(op.Target);
             validate(op.Target);
             if (op.Kind == "apply" && op.Target.Version != op.Template.SourceVersion)
                 throw new InvalidOperationException("客户端版本在预览后变化，请使用匹配模板重新预览。");
@@ -120,8 +113,8 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
                     report.Checks.Add(new("DNS 选择保留", "待核对", "重开后 DNS 选择与写入前不同，已保留客户端后续修改。"));
                     report.Success = report.FileComplete = report.RuntimeComplete = false;
                     report.Finished = true;
-                    report.Summary = "客户端重新打开后修改了原有 DNS 选择，未确认保留成功。未再次写入，请核对当前设置和备份。";
-                    Step(report, "DNS 选择待核对", 100, report.Summary);
+                    report.Summary = "客户端重开后更改了 DNS 选择。请核对后选择“确认保留当前 DNS”或“恢复所选备份”。处理前暂停应用设置和安装客户端。";
+                    Step(report, KumiryoReport.DnsReviewPhase, 100, report.Summary);
                     return 1;
                 }
                 if (op.Template.PreserveExistingRules &&
@@ -189,7 +182,12 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
         var report = KumiryoConfiguration.ReadReport(id) ?? throw new InvalidDataException("缺少操作记录。");
         if (report.Id != op.Id) throw new InvalidDataException("恢复记录与操作编号不匹配。");
         if (report.Restored) return 0;
-        using var guard = Lock(op.Target);
+        using var guard = KumiryoConfiguration.LockTarget(op.Target);
+        report = KumiryoConfiguration.ReadReport(id) ?? throw new InvalidDataException("缺少操作记录。");
+        if (report.Id != id) throw new InvalidDataException("恢复记录与操作编号不匹配。");
+        if (report.Restored) return 0;
+        if (report.NeedsDnsReview || report.Phase == KumiryoReport.DnsAcceptedPhase)
+            throw new InvalidOperationException("该操作已结束。请在历史记录中确认 DNS 选择或恢复所选备份。");
         try
         {
             validate(op.Target);

@@ -132,18 +132,51 @@ public static class KumiryoConfiguration
             try { if (ReadReport(Path.GetFileName(path)) is KumiryoReport report) result.Add(report); }
             catch (Exception ex) when (ex is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { }
         }
-        return result.OrderByDescending(x => x.Started).Take(30).ToList();
+        // Pending records must not fall outside the visible history limit.
+        return result.OrderByDescending(x => x.BlocksNextOperation).ThenByDescending(x => x.Started).Take(30).ToList();
     }
-    public static string Create(KumiryoPreview preview, KumiryoTemplate template, string kind = "apply", string restoreId = "", bool allowUiStopFallback = false)
+    public static string Create(KumiryoPreview preview, KumiryoTemplate template, string kind = "apply", string restoreId = "", bool allowUiStopFallback = false) =>
+        SaveOperation(PrepareOperation(preview, template, kind, restoreId, allowUiStopFallback));
+
+    internal static KumiryoOperation PrepareOperation(KumiryoPreview preview, KumiryoTemplate template,
+        string kind = "apply", string restoreId = "", bool allowUiStopFallback = false)
     {
         if (kind is not ("apply" or "restore")) throw new InvalidDataException("操作类型无效。");
         if (kind == "apply") KumiryoConfigPlan.Validate(template);
         if (!preview.CanApply) throw new InvalidOperationException("预检尚未通过。");
         if (preview.TemplateHash != KumiryoConfigPlan.TemplateHash(template)) throw new InvalidOperationException("模板在预览后发生变化，请重新检查。");
-        string? unfinished = History().FirstOrDefault(x => !x.Finished || x.BackupReady && x.WriteStarted && !x.Success && !x.Restored)?.Id;
-        if (unfinished is not null) throw new InvalidOperationException("存在未完成操作，请先检查并恢复该操作。");
-        return SaveOperation(new() { Kind = kind, RestoreId = restoreId, Target = preview.Target, ExpectedHash = preview.FileHash, Template = template, AllowUiStopFallback = allowUiStopFallback });
+        if (PendingOperation() is { } pending)
+            throw new InvalidOperationException(pending.NeedsDnsReview ? DnsReviewPrompt : "存在未完成操作，请先检查并恢复该操作。");
+        return new() { Kind = kind, RestoreId = restoreId, Target = preview.Target,
+            ExpectedHash = preview.FileHash, Template = template, AllowUiStopFallback = allowUiStopFallback };
     }
+    internal static FileStream LockTarget(KumiryoTarget target)
+    {
+        KumiryoPrivateFiles.Directory(Root);
+        string path = Path.Combine(Root, Contract.Hash(Path.GetFullPath(target.Preferences).ToLowerInvariant()) + ".lock");
+        KumiryoPrivateFiles.NoLinks(path);
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    public const string DnsReviewPrompt = "请在历史记录中核对 DNS 变化，确认保留当前 DNS 或恢复所选备份后再继续。";
+    public static KumiryoReport? PendingOperation() => History().FirstOrDefault(x => x.BlocksNextOperation);
+
+    public static void ConfirmCurrentDns(string id, DateTimeOffset expectedUpdate)
+    {
+        var op = ReadOperation(id, recovery: true);
+        using var guard = LockTarget(op.Target);
+        var report = ReadReport(id);
+        if (op.Kind != "apply" || !op.Template.PreserveDnsSelection || report is not { NeedsDnsReview: true } ||
+            report.Id != id || report.Updated != expectedUpdate)
+            throw new InvalidOperationException("该记录已变化或不属于 DNS 待核对操作，请刷新后重试。");
+
+        // Acknowledge only the selected history item. No preferences, client or backup writes.
+        report.Phase = KumiryoReport.DnsAcceptedPhase;
+        report.Summary = "已确认保留客户端当前 DNS 选择，未再次写入。原操作的设置与运行核验仍未完成。";
+        report.Events.Add(new(DateTimeOffset.UtcNow, report.Phase, report.Summary));
+        Save(report);
+    }
+
     public static string CreateRestore(string id, bool allowUiStopFallback = false) =>
         SaveOperation(PrepareRestore(id, allowUiStopFallback, target => ValidateTarget(target)));
 
