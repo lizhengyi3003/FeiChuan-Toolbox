@@ -22,6 +22,12 @@ if(args.Length==2&&args[0]=="--verify-database"){_=new ToolboxStore(args[1],true
 int passed=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);passed++;Console.WriteLine("PASS "+message);}
 void Rejected(Action action,string message){try{action();}catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){Check(true,message);return;}throw new Exception("未拒绝："+message);}
+if (args is ["--storage-retention"])
+{
+    await StorageRetentionTests.Run(Check);
+    Console.WriteLine($"PASS {passed} storage retention checks");
+    return;
+}
 if (args is ["--kumiryo-review"])
 {
     await KumiryoConfigTests.RunReviewChecks(Check);
@@ -40,6 +46,7 @@ try
 {
  SnapshotHistoryTests.Run(root, Check);
  if (args is ["--snapshot-history"]) return;
+ await StorageRetentionTests.Run(Check);
  var installRoot=Path.Combine(root,"installed");Directory.CreateDirectory(Path.Combine(installRoot,"Engine"));
  string uiFixture=Path.Combine(installRoot,"TunHotspot.exe"),engineFixture=Path.Combine(installRoot,"Engine","TunHotspot.Engine.exe");
  Check(SetupGate.InstallRoot(uiFixture)==installRoot&&SetupGate.InstallRoot(engineFixture)==installRoot,"界面与 Engine 使用同一安装锁目录");

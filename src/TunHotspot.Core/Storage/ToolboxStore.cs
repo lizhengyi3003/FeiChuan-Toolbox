@@ -48,6 +48,20 @@ public sealed class ToolboxStore
             CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, time TEXT NOT NULL, data TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS event_time ON events(time);
+            CREATE TABLE IF NOT EXISTS event_usage (
+                id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, pending_through INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS event_bytes_insert AFTER INSERT ON events BEGIN
+                UPDATE event_usage SET bytes = bytes + octet_length(NEW.data) WHERE NEW.rowid > pending_through;
+            END;
+            CREATE TRIGGER IF NOT EXISTS event_bytes_delete AFTER DELETE ON events BEGIN
+                UPDATE event_usage SET bytes = bytes - octet_length(OLD.data) WHERE OLD.rowid > pending_through;
+            END;
+            CREATE TRIGGER IF NOT EXISTS event_bytes_update AFTER UPDATE OF data ON events BEGIN
+                UPDATE event_usage SET bytes = bytes + octet_length(NEW.data) - octet_length(OLD.data)
+                WHERE NEW.rowid > pending_through;
+            END;
+            INSERT OR IGNORE INTO event_usage VALUES(1, 0, COALESCE((SELECT MAX(rowid) FROM events), 0));
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending_ignore (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -401,17 +415,127 @@ public sealed class ToolboxStore
                 Evidence = $"首次发现于 {snapshot.Finished.ToLocalTime():yyyy-MM-dd HH:mm:ss}；扫描 {snapshot.Id}；权限 {snapshot.Privilege}。修改来源及实际写入时刻未确认。\n{current?.Source}\n{current?.Command}" });
         }
     }
-    public void AddEvents(IEnumerable<ObservedEvent> events)
+    internal const long EventCapacityBytes = 450L * 1024 * 1024;
+    private const int EventTrimBatch = 512;
+
+    public void AddEvents(IEnumerable<ObservedEvent> events) => AddEvents(events, EventCapacityBytes);
+
+    internal void AddEvents(IEnumerable<ObservedEvent> events, long capacity)
     {
-        using var db = Open(); using var tx = db.BeginTransaction(); using var c = db.CreateCommand(); c.Transaction = tx;
-        c.CommandText = "INSERT OR IGNORE INTO events VALUES($id,$time,$data)";
-        var id = c.Parameters.Add("$id", SqliteType.Text); var time = c.Parameters.Add("$time", SqliteType.Text); var data = c.Parameters.Add("$data", SqliteType.Text);
-        foreach (var e in events) { id.Value = e.Id; time.Value = e.Time.ToString("O"); data.Value = Contract.Encode(e); c.ExecuteNonQuery(); }
-        tx.Commit();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        using var db = Open();
+        LimitEventLockWait(db);
+        foreach (var batch in events.Chunk(300))
+        {
+            using var tx = db.BeginTransaction();
+            using var c = db.CreateCommand();
+            c.Transaction = tx;
+            c.CommandText = "INSERT OR IGNORE INTO events VALUES($id,$time,$data)";
+            var id = c.Parameters.Add("$id", SqliteType.Text);
+            var time = c.Parameters.Add("$time", SqliteType.Text);
+            var data = c.Parameters.Add("$data", SqliteType.Text);
+            int oversized = 0;
+            foreach (var item in batch)
+            {
+                string text = Contract.Encode(item);
+                if (System.Text.Encoding.UTF8.GetByteCount(text) > capacity) { oversized++; continue; }
+                id.Value = item.Id;
+                time.Value = item.Time.ToUniversalTime().ToString("O");
+                data.Value = text;
+                c.ExecuteNonQuery();
+            }
+            bool more = TrimEventBatch(db, tx, capacity, oversized, foreground: true);
+            tx.Commit();
+            if (more) TrimEvents(db, capacity, default);
+        }
     }
-    public void Maintain()
+
+    // The cursor covers pre-upgrade rows only. Count a bounded suffix at a time under
+    // the same write lock as the triggers, so a restart never double-counts a batch.
+    private static bool TrimEventBatch(SqliteConnection db, SqliteTransaction tx, long capacity, int oversized = 0, bool foreground = false)
     {
-        Execute("DELETE FROM events WHERE time < $time", ("$time", DateTimeOffset.UtcNow.AddDays(-7).ToString("O")));
+        using var c = db.CreateCommand();
+        c.Transaction = tx;
+        c.CommandText = "SELECT pending_through FROM event_usage";
+        long pending = (long)c.ExecuteScalar()!;
+        if (pending > 0)
+        {
+            c.CommandText = """
+                UPDATE event_usage SET (bytes,pending_through) = (
+                    SELECT event_usage.bytes + COALESCE(SUM(size),0), COALESCE(MIN(n)-1,0)
+                    FROM (SELECT rowid AS n, octet_length(data) AS size FROM events
+                          WHERE rowid <= $end ORDER BY rowid DESC LIMIT 4096)
+                )
+                """;
+            c.Parameters.AddWithValue("$end", pending);
+            c.ExecuteNonQuery();
+        }
+        c.CommandText = "SELECT bytes FROM event_usage";
+        long excess = (long)c.ExecuteScalar()! - capacity;
+        int removed = 0;
+        if (excess > 0)
+        {
+            c.CommandText = "SELECT octet_length(data) FROM events ORDER BY time,rowid LIMIT $batch";
+            c.Parameters.AddWithValue("$batch", EventTrimBatch);
+            using (var reader = c.ExecuteReader())
+            {
+                while (excess > 0 && reader.Read()) { excess -= reader.GetInt64(0); removed++; }
+            }
+            if (removed == 0) throw new InvalidDataException("事件容量统计与记录不一致，已停止本轮清理。");
+            c.CommandText = "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY time,rowid LIMIT $count)";
+            c.Parameters.AddWithValue("$count", removed);
+            c.ExecuteNonQuery();
+        }
+        if (oversized + removed > 0)
+        {
+            c.CommandText = "INSERT OR REPLACE INTO metadata VALUES('eventRetention',$message)";
+            c.Parameters.AddWithValue("$message", Contract.Encode($"本批清理最旧事件 {removed} 条，跳过单条超限事件 {oversized} 条。长期告警不受影响。"));
+            c.ExecuteNonQuery();
+        }
+        // Do not make a foreground write synchronously migrate the entire legacy log.
+        // Startup maintenance drains the cursor; every writer also advances one slice.
+        return pending > 0 ? !foreground : excess > 0;
+    }
+
+    private static void TrimEvents(SqliteConnection db, long capacity, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            using var tx = db.BeginTransaction();
+            bool more = TrimEventBatch(db, tx, capacity);
+            tx.Commit();
+            if (!more) return;
+        }
+    }
+
+    private static void LimitEventLockWait(SqliteConnection db)
+    {
+        db.DefaultTimeout = 1;
+        using var command = db.CreateCommand();
+        command.CommandText = "PRAGMA busy_timeout=500";
+        command.ExecuteNonQuery();
+    }
+
+    internal void MaintainEvents(long capacity, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        token.ThrowIfCancellationRequested();
+        using var db = Open();
+        LimitEventLockWait(db);
+        using var c = db.CreateCommand();
+        c.CommandText = "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE time < $time ORDER BY time,rowid LIMIT $batch)";
+        c.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.AddDays(-7).ToString("O"));
+        c.Parameters.AddWithValue("$batch", EventTrimBatch);
+        while (c.ExecuteNonQuery() == EventTrimBatch) token.ThrowIfCancellationRequested();
+        TrimEvents(db, capacity, token);
+    }
+
+    public void Maintain() => Maintain(default);
+    internal void Maintain(CancellationToken token)
+    {
+        MaintainEvents(EventCapacityBytes, token);
+        token.ThrowIfCancellationRequested();
         Execute("DELETE FROM snapshots WHERE time < $time", ("$time", DateTimeOffset.UtcNow.AddDays(-30).ToString("O")));
         using (var db = Open())
         {
@@ -423,12 +547,7 @@ public sealed class ToolboxStore
             }
             ReclaimSnapshotPages(db, all: overCapacity);
         }
-        var size = Query("SELECT CAST(COALESCE(SUM(length(data)),0) AS TEXT) FROM events").FirstOrDefault();
-        if (long.TryParse(size, out var bytes) && bytes > 450L * 1024 * 1024)
-        {
-            Execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY time LIMIT (SELECT MAX(1,COUNT(*)/4) FROM events))");
-            Set("eventRetention", "高流量事件达到容量阈值，已清理最旧记录；长期告警不受影响。");
-        }
+        Set("lastMaintenanceUtc", DateTimeOffset.UtcNow);
     }
     private void ReclaimSnapshotPages(SqliteConnection db, bool all)
     {

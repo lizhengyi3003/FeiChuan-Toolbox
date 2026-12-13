@@ -1,0 +1,126 @@
+using Microsoft.Data.Sqlite;
+using TunHotspot.Core;
+
+internal static class StorageRetentionTests
+{
+    public static async Task Run(Action<bool, string> check)
+    {
+        var root = Directory.CreateTempSubdirectory("TunHotspot-retention-");
+        try
+        {
+            var store = new ToolboxStore(Path.Combine(root.FullName, "events"));
+            CheckEvents(store, check);
+            await CheckScheduling(store, check);
+        }
+        finally { root.Delete(true); }
+    }
+
+    private static SqliteConnection Open(string path)
+    {
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = path, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
+        db.Open();
+        return db;
+    }
+
+    private static long Scalar(SqliteConnection db, string sql)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = sql;
+        return (long)cmd.ExecuteScalar()!;
+    }
+
+    private static void CheckEvents(ToolboxStore store, Action<bool, string> check)
+    {
+        using var db = Open(Path.Combine(store.Root, "toolbox.db"));
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO events VALUES('a','2020','中文');
+            INSERT INTO events VALUES('b','2021','测试');
+            INSERT INTO alerts VALUES('protected','{}');
+            INSERT INTO control_history VALUES('protected','{}');
+            INSERT INTO decision_history VALUES('protected','entry','2020','{}');
+            """;
+        cmd.ExecuteNonQuery();
+        check(Scalar(db, "SELECT bytes FROM event_usage") == 12 &&
+            Scalar(db, "SELECT SUM(length(data)) FROM events") == 4, "中文事件按 12 字节计量，非 4 个字符");
+        store.AddEvents([new() { Detail = "oversized" }], 6);
+        check(Scalar(db, "SELECT COUNT(*) FROM events WHERE id='b'") == 1 &&
+            Scalar(db, "SELECT bytes FROM event_usage") == 6, "写入跳过超大单条并仅移除最旧事件");
+        store.Maintain();
+        check(Scalar(db, "SELECT bytes FROM event_usage") == 0 && Scalar(db,
+            "SELECT (SELECT count(*) FROM alerts)+(SELECT count(*) FROM control_history)+(SELECT count(*) FROM decision_history)") == 3,
+            "七天过期清理保留告警、控制和决策历史");
+        // Simulate an existing v1 database, before its first byte-accounting migration.
+        cmd.CommandText = """
+            DROP TRIGGER event_bytes_insert;
+            DROP TRIGGER event_bytes_update;
+            DROP TRIGGER event_bytes_delete;
+            DROP TABLE event_usage;
+            WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+            INSERT INTO events SELECT printf('%05d',i),$time, printf('%0*d',10+i%100,i) FROM seq;
+            """;
+        cmd.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O"));
+        cmd.ExecuteNonQuery();
+        const long budget = 2500;
+        long oldRemaining = Scalar(db, "SELECT SUM(octet_length(data)) FROM events WHERE rowid > 2500");
+        check(oldRemaining > budget, $"旧算法删四分之一后仍剩 {oldRemaining} 字节，超出测试预算");
+        store = new ToolboxStore(store.Root);
+        var newest = new ObservedEvent { Id = "newest", Detail = "最新" };
+        store.AddEvents([newest, newest], budget);
+        check(Scalar(db, "SELECT pending_through FROM event_usage") > 0, "首次写入仅迁移有限行数");
+        store = new ToolboxStore(store.Root);
+        store.MaintainEvents(budget, default);
+        long actual = Scalar(db, "SELECT SUM(octet_length(data)) FROM events");
+        check(actual <= budget && actual == Scalar(db, "SELECT bytes FROM event_usage") &&
+            Scalar(db, "SELECT pending_through FROM event_usage") == 0,
+            $"中断续算后 10000 条异构事件清理至 {actual} / {budget} 字节，计数与独立汇总一致");
+        check(Scalar(db, "SELECT COUNT(*) FROM events WHERE id IN ('10000','newest')") == 2 &&
+            Scalar(db, "SELECT MAX(rowid)-MIN(rowid)+1-COUNT(*) FROM events") == 0,
+            "保留最新连续后缀，相同时间按插入顺序稳定淘汰");
+        store.AddEvents([newest], budget);
+        check(Scalar(db, "SELECT bytes FROM event_usage") == actual, "重复事件不增加计量值");
+        store.AddEvents(Enumerable.Range(0, 750).Select(i => new ObservedEvent
+            { Id = $"new-{i}", Detail = new string('x', 1 + i % 500) }), budget);
+        check(Scalar(db, "SELECT bytes FROM event_usage") <= budget &&
+            Scalar(db, "SELECT SUM(octet_length(data)) FROM events") == Scalar(db, "SELECT bytes FROM event_usage") &&
+            store.Events(20).Any(x => x.Id == "new-749"), "正常高频多批写入即收敛，不依赖小时维护");
+        store.AddEvents([new() { Detail = new string('x', 5000) }], budget);
+        check(store.Events().Any(x => x.Id == "new-749") && store.Get<string>("eventRetention")!.Contains("超限事件 1"),
+            "超大单条不挤掉最新有效事件且有丢弃提示");
+    }
+
+    private static async Task CheckScheduling(ToolboxStore store, Action<bool, string> check)
+    {
+        using var db = Open(Path.Combine(store.Root, "toolbox.db"));
+        using var blocker = db.BeginTransaction();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var waits = new List<TimeSpan>();
+        var failures = new List<Exception>();
+        int calls = 0;
+        await LiveMonitor.RunPeriodic(() =>
+        {
+            calls++;
+            if (calls == 1) throw new IOException("synthetic scan failure");
+            store.MaintainEvents(2500, stop.Token);
+            return Task.CompletedTask;
+        }, TimeSpan.FromHours(1), failures.Add, stop.Token, (delay, _) =>
+        {
+            waits.Add(delay);
+            if (calls == 2) blocker.Rollback();
+            if (calls >= 3) stop.Cancel();
+            return Task.CompletedTask;
+        });
+        check(failures is [IOException, SqliteException { SqliteErrorCode: 5 or 6 }] && calls == 3,
+            "首轮立即执行，扫描异常与真实 SQLite 写锁均未终止后续维护");
+        check(waits.SequenceEqual(new[] { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromHours(1) }),
+            "失败退避，成功后恢复小时调度");
+        using var cancel = new CancellationTokenSource();
+        int errors = 0;
+        var waiting = LiveMonitor.RunPeriodic(() => Task.CompletedTask, TimeSpan.FromHours(1), _ => errors++, cancel.Token);
+        cancel.Cancel();
+        await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+        try { store.MaintainEvents(2500, cancel.Token); throw new Exception("取消失效"); }
+        catch (OperationCanceledException) { check(errors == 0, "取消打断定时等待并阻止新一轮数据库写入"); }
+    }
+}
