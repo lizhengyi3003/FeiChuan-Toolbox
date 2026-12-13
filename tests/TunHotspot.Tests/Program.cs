@@ -28,6 +28,12 @@ if (args is ["--storage-retention"])
     Console.WriteLine($"PASS {passed} storage retention checks");
     return;
 }
+if (args is ["--kumiryo-recovery"])
+{
+    await KumiryoConfigTests.RunRecoveryChecks(Check);
+    Console.WriteLine($"PASS {passed} configuration recovery checks");
+    return;
+}
 if (args is ["--kumiryo-review"])
 {
     await KumiryoConfigTests.RunReviewChecks(Check);
@@ -186,6 +192,7 @@ try
  var deniedRoot=Path.Combine(root,"blocked-diagnostics");Directory.CreateDirectory(deniedRoot);File.WriteAllText(Path.Combine(deniedRoot,"diagnostics"),"not a directory");var fallbackIncident=new DiagnosticLog(deniedRoot).Record("日志兜底测试",new IOException("QA"));
  Check(fallbackIncident.LogPath.Length>0&&fallbackIncident.StorageWarning.Length>0,"主诊断目录不可写时使用独立的备用日志目录");
  await KumiryoConfigTests.RunReviewChecks(Check);
+ await KumiryoConfigTests.RunRecoveryChecks(Check);
  await KumiryoConfigTests.Run(root,Check);
  await KumiryoTemplateStatusTests.Run(root,Check);
  StartupEntry Entry(bool? enabled=true)=>new(){Id=new string('a',64),Provider="run",Category="普通登录启动",Name="QA fixture",Enabled=enabled,Mode="登录",Command="test.exe --token \"private-value\"",Configuration=new(){{"enabled",enabled?.ToString()??"unknown"}}};

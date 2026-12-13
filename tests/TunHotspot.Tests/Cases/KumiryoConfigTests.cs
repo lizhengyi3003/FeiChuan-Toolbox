@@ -76,6 +76,120 @@ internal static class KumiryoConfigTests
         catch (OperationCanceledException) { check(true, "慢读取未结束时关闭页面并释放令牌源，丢弃迟到结果"); }
     }
 
+    public static async Task RunRecoveryChecks(Action<bool, string> check)
+    {
+        var fixture = Directory.CreateTempSubdirectory("TunHotspot-restore-");
+        var previous = KumiryoConfiguration.FixtureRoot.Value;
+        KumiryoConfiguration.FixtureRoot.Value = fixture.FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(fixture.FullName, "diagnostics"));
+            var target = new KumiryoTarget
+            {
+                Preferences = Path.Combine(fixture.FullName, "shared_preferences.json"),
+                Executable = Path.Combine(fixture.FullName, "kumiryo.exe"),
+                Version = "0.2.6"
+            };
+            var fake = new FakeClient(target);
+            var runner = new KumiryoJobRunner(fake, t => KumiryoConfiguration.ValidateTarget(t, executable: false));
+            var template = KumiryoConfigPlan.Embedded(target.Version);
+            var before = Fixture(template);
+            var settings = KumiryoConfigPlan.Settings(before);
+            settings["patchClashConfig"]!["dns"]!["nameserver"] = new JsonArray("192.0.2.10");
+            before["flutter.config"] = settings.ToJsonString();
+            var legacy = Contract.Decode<KumiryoTemplate>(Contract.Encode(template));
+            legacy.Settings["patchClashConfig"]!["dns"] = null;
+            var after = (JsonObject)before.DeepClone();
+            var changed = KumiryoConfigPlan.Settings(after);
+            changed["patchClashConfig"]!["dns"] = null;
+            after["flutter.config"] = changed.ToJsonString();
+            JsonObject Read() => KumiryoConfigPlan.ReadPreferences(File.ReadAllText(target.Preferences));
+            string Save(KumiryoTemplate source, string? device = null)
+            {
+                var op = new KumiryoOperation
+                {
+                    Target = target, Template = source,
+                    ExpectedHash = Contract.Hash(File.ReadAllText(target.Preferences))
+                };
+                if (device is not null) op.DeviceId = device;
+                Directory.CreateDirectory(KumiryoConfiguration.JobFolder(op.Id));
+                return KumiryoConfiguration.SaveOperation(op);
+            }
+            string PersistLegacy(bool interrupted)
+            {
+                File.WriteAllText(target.Preferences, before.ToJsonString());
+                string id = Save(legacy);
+                string folder = KumiryoConfiguration.JobFolder(id);
+                KumiryoPrivateFiles.Protect(Path.Combine(folder, "before.dpapi"), before.ToJsonString());
+                KumiryoPrivateFiles.Protect(Path.Combine(folder, "after.dpapi"), after.ToJsonString());
+                var report = KumiryoConfiguration.ReadReport(id)!;
+                report.BackupReady = report.WriteStarted = report.ClientWasRunning = true;
+                report.Written = report.Success = report.Finished = !interrupted;
+                KumiryoConfiguration.Save(report);
+                File.WriteAllText(target.Preferences, after.ToJsonString());
+                return id;
+            }
+            string written = PersistLegacy(false);
+            Reject(() => KumiryoConfiguration.ReadOperation(written), check, "历史 DNS 空节点不能用于新的应用操作");
+            check(KumiryoConfiguration.ReadOperation(written, recovery: true).Id == written, "旧请求通过恢复专用结构检查");
+            string wrong = Save(legacy, device: "foreign");
+            Reject(() => KumiryoConfiguration.ReadOperation(wrong, recovery: true), check, "旧恢复入口保持设备身份约束");
+            var malformed = Contract.Decode<KumiryoTemplate>(Contract.Encode(legacy));
+            malformed.Settings.Remove("vpnProps");
+            string invalid = Save(malformed);
+            Reject(() => KumiryoConfiguration.ReadOperation(invalid, recovery: true), check, "旧恢复入口仍拒绝缺少模块的记录");
+            var restore = KumiryoConfiguration.PrepareRestore(written, false, t => KumiryoConfiguration.ValidateTarget(t, executable: false));
+            Directory.CreateDirectory(KumiryoConfiguration.JobFolder(restore.Id));
+            string manual = KumiryoConfiguration.SaveOperation(restore);
+            KumiryoConfiguration.SetCaller(manual);
+            check(await runner.Run(manual) == 0 && KumiryoConfiguration.ReadReport(written)!.Restored &&
+                JsonNode.DeepEquals(Read(), before), "手动恢复经持久化请求和加密备份还原旧版 DNS 覆写");
+            string interrupted = PersistLegacy(true);
+            KumiryoConfiguration.SetCaller(interrupted, recovery: true);
+            check(await runner.Recover(interrupted) == 0 && KumiryoConfiguration.ReadReport(interrupted)!.Restored &&
+                JsonNode.DeepEquals(Read(), before), "中断恢复经原请求和加密备份还原旧版 DNS 覆写");
+            string conflict = PersistLegacy(true);
+            var newer = KumiryoConfigPlan.Settings(after);
+            newer["patchClashConfig"]!["dns"] = new JsonObject { ["nameserver"] = new JsonArray("192.0.2.30") };
+            var modified = (JsonObject)after.DeepClone();
+            modified["flutter.config"] = newer.ToJsonString();
+            File.WriteAllText(target.Preferences, modified.ToJsonString());
+            int stops = fake.Stops;
+            check(await runner.Recover(conflict) == 1 && stops == fake.Stops && JsonNode.DeepEquals(Read(), modified),
+                "历史恢复遇到后续冲突在退出前停止，不覆盖新设置");
+
+            File.WriteAllText(target.Preferences, before.ToJsonString());
+            fake.ChangeDnsAtNextStart = true;
+            string drift = Save(template);
+            int exit = await runner.Run(drift);
+            var outcome = KumiryoConfiguration.ReadReport(drift)!;
+            check(exit != 0 && outcome is { Finished: true, Success: false, FileComplete: false, RuntimeComplete: false, Restored: false }
+                && outcome.Checks.Any(x => x.Name == "DNS 选择保留" && x.State == "待核对"), "客户端重开后非空 DNS 从 A 变为 B，未标记完整或成功");
+            check(fake.Stops == stops + 1 && JsonNode.DeepEquals(KumiryoConfigPlan.Settings(Read())["patchClashConfig"]!["dns"]!["nameserver"],
+                new JsonArray("192.0.2.20")) && KumiryoConfigPlan.ProtectedContentEqual(before, Read()),
+                "保留客户端后续 DNS 选择和非模板内容，未触发二次退出或回写");
+            var blocked = new KumiryoPreview { Blocks = ["fixture failure"] };
+            check(KumiryoTemplateStatus.AdministratorDifferences(blocked).Contains("不可用") &&
+                !KumiryoTemplateStatus.AdministratorDifferences(new()).Contains("0 处差异") &&
+                blocked.Blocks.Single() == "fixture failure", "预览失败或未完成时不显示零差异且保留错误");
+            string previewId = Guid.NewGuid().ToString("N");
+            var previewFolder = Directory.CreateDirectory(Path.Combine(fixture.FullName, "previews", previewId));
+            File.WriteAllText(Path.Combine(previewFolder.FullName, "response.json"), Contract.Encode(new KumiryoPreview()));
+            check(!KumiryoConfiguration.ReadAdministratorPreview(previewId).CanApply, "未完成的管理员响应禁止进入写入流程");
+            var complete = new KumiryoPreview
+            {
+                Checks = KumiryoConfiguration.VerifyModules(template.Settings, template),
+                UnmanagedTargetFieldCount = 0, PolicyPreservedArrayCount = 3
+            };
+            check(KumiryoTemplateStatus.AdministratorDifferences(complete).Contains("0 处差异"), "完整管理员预览可如实报告零差异");
+        }
+        finally
+        {
+            KumiryoConfiguration.FixtureRoot.Value = previous;
+            fixture.Delete(true);
+        }
+    }
+
     public static async Task Run(string testRoot, Action<bool, string> check)
     {
         var template = KumiryoConfigPlan.Embedded("0.2.4");
@@ -460,7 +574,7 @@ internal static class KumiryoConfigTests
     }
     private sealed class FakeClient(KumiryoTarget target) : IKumiryoClient
     {
-        public int Starts, Stops; public bool RefuseStop, FailNextStart, OverwriteAtNextStart;
+        public int Starts, Stops; public bool RefuseStop, FailNextStart, OverwriteAtNextStart, ChangeDnsAtNextStart;
         private bool _running = true;
         public bool Running(KumiryoTarget t) => _running;
         public bool Connected(KumiryoTarget t) => false;
@@ -469,6 +583,15 @@ internal static class KumiryoConfigTests
         {
             Starts++; if (FailNextStart) { FailNextStart = false; throw new IOException("fixture start failure"); }
             _running = true;
+            if (ChangeDnsAtNextStart)
+            {
+                ChangeDnsAtNextStart = false;
+                var root = KumiryoConfigPlan.ReadPreferences(File.ReadAllText(target.Preferences));
+                var config = KumiryoConfigPlan.Settings(root);
+                config["patchClashConfig"]!["dns"]!["nameserver"] = new JsonArray("192.0.2.20");
+                root["flutter.config"] = config.ToJsonString();
+                File.WriteAllText(target.Preferences, root.ToJsonString());
+            }
             if (OverwriteAtNextStart)
             {
                 OverwriteAtNextStart = false; var root = KumiryoConfigPlan.ReadPreferences(File.ReadAllText(target.Preferences)); var config = KumiryoConfigPlan.Settings(root); config["patchClashConfig"]!["mixed-port"] = 18888; root["flutter.config"] = config.ToJsonString(); File.WriteAllText(target.Preferences, root.ToJsonString());

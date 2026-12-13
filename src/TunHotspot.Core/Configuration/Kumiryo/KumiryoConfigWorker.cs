@@ -12,12 +12,12 @@ public static class KumiryoConfigWorker
     }
     public static async Task<int> Recover(string id)
     {
-        var op = KumiryoConfiguration.ReadOperation(id); using var client = new KumiryoClient(op);
+        var op = KumiryoConfiguration.ReadOperation(id, recovery: true); using var client = new KumiryoClient(op);
         return await new KumiryoJobRunner(client, KumiryoConfiguration.ValidateExecutionTarget).Recover(id);
     }
     public static async Task<int> Watch(string id, int workerId)
     {
-        var op = KumiryoConfiguration.ReadOperation(id); using var client = new KumiryoClient(op);
+        var op = KumiryoConfiguration.ReadOperation(id, recovery: true); using var client = new KumiryoClient(op);
         using var worker = Process.GetProcessById(workerId);
         if (workerId == Environment.ProcessId || worker.SessionId != Process.GetCurrentProcess().SessionId || ProcessSecurity.UserSid(workerId) != Contract.Sid) return 1;
         string workerPath = ProcessSecurity.Processes().First(x => x.Pid == workerId).Path;
@@ -41,7 +41,7 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
     {
         report.Phase = phase; report.Progress = progress;
         report.Events.Add(new(DateTimeOffset.UtcNow, phase, detail)); KumiryoConfiguration.Save(report);
-        new DiagnosticLog(DataPaths.UserRoot).Event("配置迁移","信息",phase,$"操作 {report.Id} · {progress}% · {detail}");
+        new DiagnosticLog(KumiryoConfiguration.FixtureRoot.Value ?? DataPaths.UserRoot).Event("配置迁移","信息",phase,$"操作 {report.Id} · {progress}% · {detail}");
     }
     private static FileStream Lock(KumiryoTarget target)
     {
@@ -80,8 +80,8 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
             JsonObject after;
             if (op.Kind == "restore")
             {
-                var prior = KumiryoConfiguration.ReadOperation(op.RestoreId); var priorReport = KumiryoConfiguration.ReadReport(op.RestoreId);
-                if (priorReport is not { BackupReady: true, Written: true, Restored: false } || !Path.GetFullPath(prior.Target.Preferences).Equals(Path.GetFullPath(op.Target.Preferences), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("原操作没有可恢复备份，或恢复目标已变化。");
+                var prior = KumiryoConfiguration.ReadOperation(op.RestoreId, recovery: true); var priorReport = KumiryoConfiguration.ReadReport(op.RestoreId);
+                if (priorReport is not { BackupReady: true, Written: true, Restored: false } || priorReport.Id != op.RestoreId || !Path.GetFullPath(prior.Target.Preferences).Equals(Path.GetFullPath(op.Target.Preferences), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("原操作没有可恢复备份，或恢复目标已变化。");
                 string originalFolder = KumiryoConfiguration.JobFolder(op.RestoreId);
                 var original = KumiryoConfigPlan.ReadPreferences(KumiryoPrivateFiles.Unprotect(Path.Combine(originalFolder, "before.dpapi")));
                 var applied = KumiryoConfigPlan.ReadPreferences(KumiryoPrivateFiles.Unprotect(Path.Combine(originalFolder, "after.dpapi")));
@@ -113,6 +113,17 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
             {
                 var actualSettings = KumiryoConfigPlan.Settings(actual);
                 report.Checks = KumiryoConfiguration.VerifyModules(actualSettings, op.Template);
+                // A second merge against the reopened file would accept any nonempty selection.
+                // Compare with the pre-write copy and leave the client's later choices intact.
+                if (!KumiryoConfigPlan.PreservedDnsUnchanged(KumiryoConfigPlan.Settings(before), actualSettings, op.Template))
+                {
+                    report.Checks.Add(new("DNS 选择保留", "待核对", "重开后 DNS 选择与写入前不同，已保留客户端后续修改。"));
+                    report.Success = report.FileComplete = report.RuntimeComplete = false;
+                    report.Finished = true;
+                    report.Summary = "客户端重新打开后修改了原有 DNS 选择，未确认保留成功。未再次写入，请核对当前设置和备份。";
+                    Step(report, "DNS 选择待核对", 100, report.Summary);
+                    return 1;
+                }
                 if (op.Template.PreserveExistingRules &&
                     !JsonNode.DeepEquals(KumiryoConfigPlan.Settings(after)["globalAddedRules"], actualSettings["globalAddedRules"]))
                     report.Checks.Add(new("已有附加规则", "未通过", "客户端重开后附加规则与写入结果不一致。"));
@@ -174,7 +185,9 @@ internal sealed class KumiryoJobRunner(IKumiryoClient client, Action<KumiryoTarg
     }
     public async Task<int> Recover(string id)
     {
-        var op = KumiryoConfiguration.ReadOperation(id); var report = KumiryoConfiguration.ReadReport(id) ?? throw new InvalidDataException("缺少操作记录。");
+        var op = KumiryoConfiguration.ReadOperation(id, recovery: true);
+        var report = KumiryoConfiguration.ReadReport(id) ?? throw new InvalidDataException("缺少操作记录。");
+        if (report.Id != op.Id) throw new InvalidDataException("恢复记录与操作编号不匹配。");
         if (report.Restored) return 0;
         using var guard = Lock(op.Target);
         try

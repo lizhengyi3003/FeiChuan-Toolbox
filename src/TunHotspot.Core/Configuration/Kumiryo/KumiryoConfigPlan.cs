@@ -45,7 +45,7 @@ public sealed class KumiryoOperation
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string OwnerSid { get; set; } = Contract.Sid;
-    public string DeviceId { get; set; } = Contract.DeviceId;
+    public string DeviceId { get; set; } = KumiryoConfiguration.OperationDeviceId;
     public string Kind { get; set; } = "apply";
     public string RestoreId { get; set; } = "";
     public KumiryoTarget Target { get; set; } = new();
@@ -152,7 +152,13 @@ public static class KumiryoConfigPlan
             style.Remove("type");
         }
     }
-    public static void Validate(KumiryoTemplate template)
+    public static void Validate(KumiryoTemplate template) => ValidateStructure(template, historicalRecord: false);
+
+    // The old request is evidence for recovery only. Recovery uses encrypted before/after
+    // images and RestoreBetween, never the request template as a merge source.
+    internal static void ValidateRecoveryRecord(KumiryoTemplate template) => ValidateStructure(template, historicalRecord: true);
+
+    private static void ValidateStructure(KumiryoTemplate template, bool historicalRecord)
     {
         if (template.Schema != 1 || template.Name.Length > 100 || template.SourceVersion.Length > 40) throw new InvalidDataException("模板版本或元数据无效。");
         if (template.Settings.Count != Modules.Length || Modules.Any(x => !template.Settings.ContainsKey(x.Key))) throw new InvalidDataException("模板必须完整包含九个设置模块，且不能携带订阅或账号字段。");
@@ -162,7 +168,7 @@ public static class KumiryoConfigPlan
             bool valid = m.Key == "overrideDns" ? node is JsonValue value && value.TryGetValue<bool>(out _) : m.Key == "globalAddedRules" ? node is JsonArray : node is JsonObject;
             if (!valid) throw new InvalidDataException("模板模块类型不正确：" + m.Name);
         }
-        if (template.PreserveDnsSelection && template.Settings["patchClashConfig"] is JsonObject patch &&
+        if (!historicalRecord && template.PreserveDnsSelection && template.Settings["patchClashConfig"] is JsonObject patch &&
             patch.TryGetPropertyValue("dns", out var dns) && dns is not JsonObject)
             throw new InvalidDataException("保留 DNS 选择时，模板中的 dns 必须是对象或省略，不能清空。");
         if (template.Settings["globalAddedRules"] is JsonArray rules)
@@ -264,6 +270,15 @@ public static class KumiryoConfigPlan
             if (proposed.ContainsKey(key) && current[key] is JsonArray { Count: > 0 } addresses)
                 yield return (key, addresses);
     }
+    internal static bool PreservedDnsUnchanged(JsonObject before, JsonObject actual, KumiryoTemplate template)
+    {
+        if (!template.PreserveDnsSelection || before["patchClashConfig"] is not JsonObject patch ||
+            patch["dns"] is not JsonObject original) return true;
+        var dns = (actual["patchClashConfig"] as JsonObject)?["dns"] as JsonObject;
+        return DnsSelectionKeys.All(key => original[key] is not JsonArray { Count: > 0 } addresses ||
+            JsonNode.DeepEquals(addresses, dns?[key]));
+    }
+
     private static void Diff(JsonNode? old, JsonNode? next, string path, List<KumiryoDifference> output)
     {
         if (old is JsonObject a && next is JsonObject b)

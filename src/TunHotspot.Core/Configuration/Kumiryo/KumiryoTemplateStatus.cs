@@ -63,6 +63,15 @@ public static class KumiryoTemplateStatus
 
     public const string SettingsBoundary = "按所选模板声明的字段及保留策略比较。未由模板管理的目标字段会保留；对象按字段合并，数组按整表替换，保留策略明确跳过的数组不计入差异。结果一致不代表曾执行应用，也不代表运行核心已经核验。";
 
+    internal static bool AdministratorPreviewComplete(KumiryoPreview preview) =>
+        preview.CanApply && preview.UnmanagedTargetFieldCount.HasValue && preview.PolicyPreservedArrayCount.HasValue &&
+        KumiryoConfigPlan.Modules.All(module => preview.Checks.Any(check => check.Name == module.Name));
+
+    public static string AdministratorDifferences(KumiryoPreview preview) =>
+        AdministratorPreviewComplete(preview)
+            ? $"所选模板声明字段有 {preview.Differences.Count} 处差异。"
+            : "管理员预览未完成，差异数暂不可用。";
+
     public static string Coverage(int? unmanaged, int? preserved) =>
         (unmanaged is int fields ? $"九个模块中有 {fields} 个本机字段未由模板管理。" : "未管理字段数待核对。") +
         (preserved is int arrays ? $"另有 {arrays} 个本机数组按策略保留。" : "按策略保留的数组数待核对。");
@@ -74,6 +83,7 @@ public static class KumiryoTemplateStatus
             "版本" or "账号、订阅与登录信息" or "权限" => "范围与版本",
             "恢复后的持久设置" or "恢复文件读回" => "恢复核验",
             "已有附加规则" => "规则保留",
+            "DNS 选择保留" => "DNS 选择保留",
             _ when KumiryoConfigPlan.Modules.Any(m => m.Name == x.Name) => "所选模板声明字段",
             _ => "运行核验"
         });

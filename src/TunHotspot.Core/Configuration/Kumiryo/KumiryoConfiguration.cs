@@ -8,6 +8,9 @@ namespace TunHotspot.Core;
 public static class KumiryoConfiguration
 {
     internal static readonly AsyncLocal<string?> FixtureRoot = new();
+    // Synthetic histories have their own device identity and cannot be replayed as live operations.
+    internal static string OperationDeviceId => FixtureRoot.Value is string fixture
+        ? "fixture-" + Contract.Hash(Path.GetFullPath(fixture)) : Contract.DeviceId;
     public static string Root => FixtureRoot.Value ?? Path.Combine(DataPaths.UserRoot, "KumiryoConfiguration");
     public static string DefaultPreferences => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "com.kumiryo", "Kumiryo", "shared_preferences.json");
     public static KumiryoTarget Discover()
@@ -134,18 +137,23 @@ public static class KumiryoConfiguration
     public static string Create(KumiryoPreview preview, KumiryoTemplate template, string kind = "apply", string restoreId = "", bool allowUiStopFallback = false)
     {
         if (kind is not ("apply" or "restore")) throw new InvalidDataException("操作类型无效。");
+        if (kind == "apply") KumiryoConfigPlan.Validate(template);
         if (!preview.CanApply) throw new InvalidOperationException("预检尚未通过。");
         if (preview.TemplateHash != KumiryoConfigPlan.TemplateHash(template)) throw new InvalidOperationException("模板在预览后发生变化，请重新检查。");
         string? unfinished = History().FirstOrDefault(x => !x.Finished || x.BackupReady && x.WriteStarted && !x.Success && !x.Restored)?.Id;
         if (unfinished is not null) throw new InvalidOperationException("存在未完成操作，请先检查并恢复该操作。");
         return SaveOperation(new() { Kind = kind, RestoreId = restoreId, Target = preview.Target, ExpectedHash = preview.FileHash, Template = template, AllowUiStopFallback = allowUiStopFallback });
     }
-    public static string CreateRestore(string id, bool allowUiStopFallback = false)
+    public static string CreateRestore(string id, bool allowUiStopFallback = false) =>
+        SaveOperation(PrepareRestore(id, allowUiStopFallback, target => ValidateTarget(target)));
+
+    internal static KumiryoOperation PrepareRestore(string id, bool allowUiStopFallback, Action<KumiryoTarget> validate)
     {
-        var source = ReadOperation(id); var report = ReadReport(id);
-        if (report is not { BackupReady: true, Written: true, Restored: false }) throw new InvalidOperationException("此操作没有可恢复的已写入备份。");
-        ValidateTarget(source.Target);
-        return SaveOperation(new() { Kind = "restore", RestoreId = id, Target = source.Target, Template = source.Template, ExpectedHash = Contract.Hash(KumiryoPrivateFiles.Read(source.Target.Preferences)), AllowUiStopFallback = allowUiStopFallback });
+        var source = ReadOperation(id, recovery: true); var report = ReadReport(id);
+        if (report is not { BackupReady: true, Written: true, Restored: false } || report.Id != id) throw new InvalidOperationException("此操作没有可恢复的已写入备份。");
+        validate(source.Target);
+        return new() { Kind = "restore", RestoreId = id, Target = source.Target, Template = source.Template,
+            ExpectedHash = Contract.Hash(KumiryoPrivateFiles.Read(source.Target.Preferences)), AllowUiStopFallback = allowUiStopFallback };
     }
     public static bool WorkerAlive(KumiryoReport report)
     {
@@ -202,9 +210,9 @@ public static class KumiryoConfiguration
         if (Contract.Elevated && !Path.GetFullPath(target.Preferences).Equals(Path.GetFullPath(DefaultPreferences), StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("管理员模式只处理当前账户标准 Kumiryo 设置目录；自定义目录请用普通权限执行。");
         ValidateTarget(target);
     }
-    public static void SetCaller(string id)
+    public static void SetCaller(string id, bool recovery = false)
     {
-        var op = ReadOperation(id); op.CallerPid = Environment.ProcessId; op.CallerStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
+        var op = ReadOperation(id, recovery); op.CallerPid = Environment.ProcessId; op.CallerStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
         KumiryoPrivateFiles.Atomic(Path.Combine(JobFolder(id), "request.json"), Contract.Encode(op));
     }
     public static string CreateAdministratorPreview(KumiryoTarget target, KumiryoTemplate template)
@@ -230,7 +238,10 @@ public static class KumiryoConfiguration
     public static KumiryoPreview ReadAdministratorPreview(string id)
     {
         if (!Guid.TryParseExact(id, "N", out _)) throw new InvalidDataException("核验编号无效。");
-        return Contract.Decode<KumiryoPreview>(KumiryoPrivateFiles.Read(Path.Combine(Root, "previews", id, "response.json")));
+        var preview = Contract.Decode<KumiryoPreview>(KumiryoPrivateFiles.Read(Path.Combine(Root, "previews", id, "response.json")));
+        if (preview.CanApply && !KumiryoTemplateStatus.AdministratorPreviewComplete(preview))
+            preview.Blocks.Add("管理员预览信息不完整，请重新核验。");
+        return preview;
     }
     internal static string SaveOperation(KumiryoOperation operation)
     {
@@ -238,11 +249,13 @@ public static class KumiryoConfiguration
         KumiryoPrivateFiles.Atomic(Path.Combine(folder, "request.json"), Contract.Encode(operation));
         Save(new() { Id = operation.Id, Phase = "等待执行", Summary = "即将核对当前文件并建立加密备份。" }); return operation.Id;
     }
-    internal static KumiryoOperation ReadOperation(string id)
+    internal static KumiryoOperation ReadOperation(string id, bool recovery = false)
     {
         var operation = Contract.Decode<KumiryoOperation>(KumiryoPrivateFiles.Read(Path.Combine(JobFolder(id), "request.json")));
-        if (operation.Id != id || operation.OwnerSid != Contract.Sid || operation.DeviceId != Contract.DeviceId || operation.Kind is not ("apply" or "restore")) throw new InvalidDataException("操作不属于当前账户或本机。");
-        KumiryoConfigPlan.Validate(operation.Template); return operation;
+        if (operation.Id != id || operation.OwnerSid != Contract.Sid || operation.DeviceId != OperationDeviceId || operation.Kind is not ("apply" or "restore")) throw new InvalidDataException("操作不属于当前账户或本机。");
+        if (recovery || operation.Kind == "restore") KumiryoConfigPlan.ValidateRecoveryRecord(operation.Template);
+        else KumiryoConfigPlan.Validate(operation.Template);
+        return operation;
     }
     internal static void Save(KumiryoReport report)
     {

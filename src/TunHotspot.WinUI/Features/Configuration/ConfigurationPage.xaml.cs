@@ -324,6 +324,11 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
     private async Task AdministratorCheck()
     {
         if (_qa || _busy || _target is null) return;
+        _preview = null;
+        StatusTitle.Text = "管理员预览尚未完成";
+        StatusDetail.Text = "差异数暂不可用。";
+        DifferenceItems.ItemsSource = null;
+        ShowChecks([]);
         string id = KumiryoConfiguration.CreateAdministratorPreview(_target, _template); SetBusy(true);
         try
         {
@@ -338,7 +343,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
             ShowChecks(_preview.Checks); BlockingReasons.Text = string.Join("\n", _preview.Blocks);
             DifferenceItems.ItemsSource = _preview.Differences.Take(200).Select(x => $"{x.Path}\n{x.Before} → {x.After}").ToList();
             StatusTitle.Text = _preview.CanApply ? "管理员核验已完成" : "管理员核验发现待处理项";
-            StatusDetail.Text = $"所选模板声明字段有 {_preview.Differences.Count} 处差异。{PreviewCoverageDetail(_preview)} 本次只读核验。";
+            StatusDetail.Text = $"{KumiryoTemplateStatus.AdministratorDifferences(_preview)}{PreviewCoverageDetail(_preview)} 本次只读核验。";
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223) { Tell("管理员核验已取消", "Windows UAC 授权已取消，没有修改客户端配置。", InfoBarSeverity.Warning); }
         finally { if (!_disposed) SetBusy(false); }
@@ -350,7 +355,7 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         if (Contract.Elevated && !administrator) { if (!recover) KumiryoConfiguration.CancelUnstarted(id); throw new InvalidOperationException("工具箱当前以管理员运行，普通执行请先正常打开工具箱。"); }
         string engine = AdminClient.EnginePath;
         if (!File.Exists(engine)) { if (!recover) KumiryoConfiguration.CancelUnstarted(id); RefreshHistory(id); throw new FileNotFoundException("配置工作组件缺失，请重新解压完整程序目录或修复安装。"); }
-        KumiryoConfiguration.SetCaller(id);
+        KumiryoConfiguration.SetCaller(id, recovery: recover);
         var start = new ProcessStartInfo(engine) { UseShellExecute = administrator, CreateNoWindow = !administrator, WorkingDirectory = Path.GetDirectoryName(engine)!, WindowStyle = ProcessWindowStyle.Hidden };
         if (administrator) start.Verb = "runas";
         foreach (string value in new[] { recover ? "--kumiryo-recover" : "--kumiryo-job", id, "--owner", Contract.Sid }) start.ArgumentList.Add(value);
