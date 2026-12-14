@@ -7,7 +7,8 @@ if(args.Length==1&&args[0]=="--installer-exit-fixture")
 }
 if(args.Length>0&&args[0]=="--hotspot-worker")
 {
-    int reads=0;while(await Console.In.ReadLineAsync() is string command){if(command=="keepalive")await Task.Delay(Timeout.Infinite);if(++reads>1)Environment.Exit(37);Console.WriteLine(Contract.Encode(new HotspotReply(true,new(false,"Unavailable",0,"fixture"))));await Console.Out.FlushAsync();}return;
+    await HotspotRecoveryTests.RunWorker(args);
+    return;
 }
 if(args.Length==2&&args[0]=="--crash-database")
 {
@@ -22,6 +23,15 @@ if(args.Length==2&&args[0]=="--verify-database"){_=new ToolboxStore(args[1],true
 int passed=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);passed++;Console.WriteLine("PASS "+message);}
 void Rejected(Action action,string message){try{action();}catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){Check(true,message);return;}throw new Exception("未拒绝："+message);}
+if (args is [] or ["--hotspot-recovery"])
+{
+    await HotspotRecoveryTests.Run(Check);
+    if (args.Length == 1)
+    {
+        Console.WriteLine($"PASS {passed} hotspot recovery checks");
+        return;
+    }
+}
 if (args is ["--monitor-gap-commit", var eventId] && Guid.TryParseExact(eventId, "N", out _))
 {
     // This fixture opens only the test parent's dedicated temporary database.
@@ -90,9 +100,9 @@ try
  Check(!recovery.Observe(clock,true,"Off")&&!recovery.Observe(clock.AddSeconds(11),true,"Off"),"热点断开先等待稳定状态");
  Check(recovery.Observe(clock.AddSeconds(12),true,"Off"),"明确保持连接后才允许重连");
  recovery.AttemptStarted(clock.AddSeconds(12));
- Check(!recovery.Observe(clock.AddSeconds(13),true,"Off")&&!recovery.Observe(clock.AddSeconds(26),true,"Off"),"重连失败后的退避抑制频繁开关");
- Check(recovery.Observe(clock.AddSeconds(27),true,"Off"),"退避完成后允许下一次重连");
- recovery.AttemptStarted(clock.AddSeconds(27));recovery.Observe(clock.AddSeconds(28),true,"On");recovery.Observe(clock.AddSeconds(29),true,"Off");
+ Check(!recovery.Observe(clock.AddSeconds(13),true,"Off")&&!recovery.Observe(clock.AddSeconds(27),true,"Off"),"重连失败后的退避抑制频繁开关");
+ Check(recovery.Observe(clock.AddSeconds(28),true,"Off"),"退避完成后允许下一次重连");
+ recovery.AttemptStarted(clock.AddSeconds(28));recovery.Observe(clock.AddSeconds(29),true,"On");recovery.Observe(clock.AddSeconds(30),true,"Off");
  Check(recovery.Attempts==2,"短暂恢复不清空重试预算");
  recovery.AttemptStarted(clock.AddSeconds(60));
  Check(recovery.Exhausted&&!recovery.Observe(clock.AddMinutes(5),true,"Off"),"三次失败停止重试而非无限循环");
