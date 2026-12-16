@@ -123,7 +123,12 @@ public sealed partial class ConfigurationPage : UserControl, IDisposable
         catch (OperationCanceledException) when (_disposed) { }
         catch (Exception ex)
         {
-            if (!_disposed) Tell("配置页面首次检查未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Warning);
+            if (!_disposed)
+            {
+                StatusTitle.Text = "检查未完成";
+                StatusDetail.Text = "本次未生成可用预览，请查看错误提示后重新预览。";
+                Tell("配置页面首次检查未完成", KumiryoConfiguration.SafeError(ex), InfoBarSeverity.Warning);
+            }
         }
         finally
         {
