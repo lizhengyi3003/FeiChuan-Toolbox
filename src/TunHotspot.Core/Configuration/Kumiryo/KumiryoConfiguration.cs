@@ -68,15 +68,16 @@ public static class KumiryoConfiguration
             KumiryoClient.CheckClientIdentity(target);
             string text = KumiryoPrivateFiles.Read(target.Preferences); var preferences = KumiryoConfigPlan.ReadPreferences(text); var config = KumiryoConfigPlan.Settings(preferences);
             result.FileHash = Contract.Hash(text); result.TemplateHash = KumiryoConfigPlan.TemplateHash(template);
-            result.UnmanagedTargetFieldCount = KumiryoConfigPlan.UnmanagedTargetFieldCount(config, template);
-            result.PolicyPreservedArrayCount = KumiryoConfigPlan.PolicyPreservedArrayCount(config, template);
+            var evaluation = KumiryoConfigPlan.EvaluateValidated(config, template);
+            result.UnmanagedTargetFieldCount = evaluation.UnmanagedTargetFieldCount;
+            result.PolicyPreservedArrayCount = evaluation.PolicyPreservedArrayCount;
             if (template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } rules)
                 result.Rules = rules.Count;
             foreach (var module in KumiryoConfigPlan.Modules)
             {
                 if (!config.ContainsKey(module.Key)) result.Blocks.Add("客户端缺少设置模块：" + module.Name + "，请核对客户端版本。");
             }
-            result.Differences = KumiryoConfigPlan.Differences(config, template);
+            result.Differences = evaluation.Differences.ToList();
             result.Checks = ModuleChecks(result.Differences);
             result.Checks.Add(new("账号、订阅与登录信息", "通过", "保留目标电脑自身的内容，不纳入迁移模板。"));
             result.Checks.Add(new("版本", target.Version == template.SourceVersion ? "通过" : "待核对", $"目标 {target.Version}；模板 {template.SourceVersion}。"));

@@ -9,6 +9,7 @@ internal static class KumiryoConfigTests
 {
     public static async Task RunReviewChecks(Action<bool, string> check)
     {
+        CheckEvaluation(check);
         var template = KumiryoConfigPlan.Embedded("0.2.6");
         var before = Fixture(template);
         var config = KumiryoConfigPlan.Settings(before);
@@ -74,6 +75,98 @@ internal static class KumiryoConfigTests
         release.Set();
         try { await read; throw new Exception("关闭后仍交付结果"); }
         catch (OperationCanceledException) { check(true, "慢读取未结束时关闭页面并释放令牌源，丢弃迟到结果"); }
+    }
+
+    private static void CheckEvaluation(Action<bool, string> check)
+    {
+        foreach (bool preserveRules in new[] { false, true })
+        foreach (bool localRules in new[] { false, true })
+        {
+            var settings = new JsonObject();
+            foreach (var module in KumiryoConfigPlan.Modules)
+                settings[module.Key] = module.Key == "overrideDns" ? JsonValue.Create(true)
+                    : module.Key == "globalAddedRules" ? new JsonArray(new JsonObject
+                    { ["value"] = "DOMAIN,template.example.test,DIRECT" }) : new JsonObject();
+            settings["appSettingProps"] = new JsonObject
+            {
+                ["optionalNull"] = null,
+                ["nested"] = new JsonObject { ["missingNull"] = null, ["existingNull"] = null }
+            };
+            settings["networkProps"]!["bypassDomain"] = new JsonArray("template.example.test");
+            var dns = new JsonObject();
+            foreach (string key in KumiryoConfigPlan.DnsSelectionKeys) dns[key] = new JsonArray("192.0.2.53");
+            settings["patchClashConfig"]!["dns"] = dns;
+            var template = new KumiryoTemplate
+            {
+                SourceVersion = "0.2.6", PreserveExistingRules = preserveRules,
+                PreserveDnsSelection = true, Settings = settings
+            };
+            var config = (JsonObject)settings.DeepClone();
+            config["globalAddedRules"] = localRules ? new JsonArray(new JsonObject
+                { ["value"] = "DOMAIN,local.example.test,DIRECT" }) : new JsonArray();
+            config["appSettingProps"]!.AsObject().Remove("optionalNull");
+            config["appSettingProps"]!["nested"]!.AsObject().Remove("missingNull");
+            config["appSettingProps"]!["unmanaged"] = new JsonObject { ["enabled"] = true, ["names"] = new JsonArray("example.test") };
+            config["networkProps"]!["bypassDomain"] = new JsonArray("local.example.test");
+            foreach (string key in KumiryoConfigPlan.DnsSelectionKeys)
+                config["patchClashConfig"]!["dns"]![key] = new JsonArray("198.51.100.53");
+            string configBefore = config.ToJsonString(), templateBefore = Contract.Encode(template);
+            var evaluation = KumiryoConfigPlan.Evaluate(config, template);
+            check(evaluation.Differences.SequenceEqual(KumiryoConfigPlan.Differences(config, template)) &&
+                evaluation.UnmanagedTargetFieldCount == KumiryoConfigPlan.UnmanagedTargetFieldCount(config, template) &&
+                evaluation.PolicyPreservedArrayCount == KumiryoConfigPlan.PolicyPreservedArrayCount(config, template),
+                $"单次评估与严格公开入口一致（规则保留 {preserveRules}，本机非空 {localRules}）");
+            check(evaluation.Differences.Any(x => x.Path == "/appSettingProps/optionalNull" && x.Before == "未设置" && x.After == "显式空值") &&
+                evaluation.Differences.Any(x => x.Path == "/appSettingProps/nested/missingNull") &&
+                evaluation.Differences.All(x => x.Path != "/appSettingProps/nested/existingNull") &&
+                evaluation.Differences.Any(x => x.Path == "/networkProps/bypassDomain" && x.After.Contains("元素内容不同")),
+                "评估区分缺键、显式 null 与同长数组内容变化");
+            check(evaluation.UnmanagedTargetFieldCount == 2 &&
+                evaluation.PolicyPreservedArrayCount == (preserveRules && localRules ? 4 : 3) &&
+                evaluation.Differences.All(x => !x.Path.StartsWith("/patchClashConfig/dns/")) &&
+                evaluation.Differences.Any(x => x.Path == "/globalAddedRules") == !(preserveRules && localRules),
+                "评估保留未知字段计数、规则策略和三组 DNS 语义");
+            var before = new JsonObject { ["flutter.config"] = configBefore, ["synthetic.marker"] = "keep" };
+            var merged = KumiryoConfigPlan.Merge(before, template);
+            var actual = KumiryoConfigPlan.Settings(merged);
+            check(KumiryoConfigPlan.Differences(actual, template).Count == 0 &&
+                KumiryoConfigPlan.ProtectedContentEqual(before, merged) &&
+                KumiryoConfigPlan.DnsSelectionKeys.All(key => JsonNode.DeepEquals(config["patchClashConfig"]!["dns"]![key], actual["patchClashConfig"]!["dns"]![key])) &&
+                JsonNode.DeepEquals(actual["appSettingProps"]!["unmanaged"], config["appSettingProps"]!["unmanaged"]),
+                "评估对应真实合并结果且不改变保留内容");
+            check(configBefore == config.ToJsonString() && templateBefore == Contract.Encode(template),
+                "评估及入口对照不修改输入字节");
+            string firstResult = JsonSerializer.Serialize(evaluation);
+            config["appSettingProps"]!["optionalNull"] = null;
+            template.Settings["networkProps"]!["bypassDomain"] = new JsonArray("updated.example.test");
+            config["appSettingProps"]!["nextLocalField"] = true;
+            var next = KumiryoConfigPlan.Evaluate(config, template);
+            check(next.Differences.All(x => x.Path != "/appSettingProps/optionalNull") &&
+                next.UnmanagedTargetFieldCount == 3 && firstResult == JsonSerializer.Serialize(evaluation) &&
+                next.Differences.SequenceEqual(KumiryoConfigPlan.Differences(config, template)),
+                "连续评估使用最新输入，旧结果不持有可变 JSON 引用");
+            check(evaluation.Differences is ICollection<KumiryoDifference> { IsReadOnly: true },
+                "评估差异集合不可修改");
+        }
+
+        var invalid = KumiryoConfigPlan.Embedded("0.2.6");
+        var target = (JsonObject)invalid.Settings.DeepClone();
+        foreach (Action<KumiryoTemplate> corrupt in new Action<KumiryoTemplate>[]
+        {
+            t => t.Settings.Remove("themeProps"),
+            t => t.Settings["appSettingProps"]!["secret"] = "synthetic-only",
+            t => t.Settings["patchClashConfig"]!["dns"] = null,
+            t => t.Settings["globalAddedRules"] = new JsonArray(new JsonObject { ["value"] = "bad\nrule" })
+        })
+        {
+            var broken = Contract.Decode<KumiryoTemplate>(Contract.Encode(invalid));
+            corrupt(broken);
+            Reject(() => KumiryoConfigPlan.Evaluate(target, broken), check, "新评估入口严格拒绝无效模板");
+            Reject(() => KumiryoConfigPlan.Validate(broken), check, "独立验证入口继续拒绝无效模板");
+            Reject(() => KumiryoConfigPlan.Differences(target, broken), check, "公开差异入口继续拒绝无效模板");
+            Reject(() => KumiryoConfigPlan.UnmanagedTargetFieldCount(target, broken), check, "公开未管理计数继续拒绝无效模板");
+            Reject(() => KumiryoConfigPlan.PolicyPreservedArrayCount(target, broken), check, "公开保留计数继续拒绝无效模板");
+        }
     }
 
     public static async Task RunRecoveryChecks(Action<bool, string> check)

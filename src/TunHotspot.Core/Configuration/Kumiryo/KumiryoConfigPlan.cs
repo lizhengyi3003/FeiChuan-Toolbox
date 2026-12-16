@@ -16,6 +16,8 @@ public sealed class KumiryoTemplate
 
 public sealed record KumiryoModule(string Key, string Name);
 public sealed record KumiryoDifference(string Path, string Before, string After);
+public sealed record KumiryoEvaluation(IReadOnlyList<KumiryoDifference> Differences,
+    int UnmanagedTargetFieldCount, int PolicyPreservedArrayCount);
 public sealed record KumiryoCheck(string Name, string State, string Detail);
 public sealed record KumiryoEvent(DateTimeOffset Time, string Phase, string Detail);
 
@@ -237,7 +239,21 @@ public static class KumiryoConfigPlan
             template.PreserveDnsSelection + "\n" + template.Settings.ToJsonString());
     public static List<KumiryoDifference> Differences(JsonObject config, KumiryoTemplate template)
     {
-        Validate(template); var list = new List<KumiryoDifference>();
+        Validate(template); return DifferencesValidated(config, template);
+    }
+    public static KumiryoEvaluation Evaluate(JsonObject config, KumiryoTemplate template)
+    {
+        Validate(template); return EvaluateValidated(config, template);
+    }
+    // Preview has already validated the same template before reading its target.
+    // Reuse validation only inside that synchronous operation; never retain JSON nodes.
+    internal static KumiryoEvaluation EvaluateValidated(JsonObject config, KumiryoTemplate template) =>
+        new(DifferencesValidated(config, template).AsReadOnly(),
+            UnmanagedTargetFieldCountValidated(config, template), PolicyPreservedArrayCountValidated(config, template));
+
+    private static List<KumiryoDifference> DifferencesValidated(JsonObject config, KumiryoTemplate template)
+    {
+        var list = new List<KumiryoDifference>();
         foreach (var module in Modules)
         {
             string path = "/" + module.Key;
@@ -251,9 +267,10 @@ public static class KumiryoConfigPlan
     }
     public static int UnmanagedTargetFieldCount(JsonObject config, KumiryoTemplate template)
     {
-        Validate(template);
-        return Modules.Sum(module => CountUnmanagedTargetFields(config[module.Key], template.Settings[module.Key]));
+        Validate(template); return UnmanagedTargetFieldCountValidated(config, template);
     }
+    private static int UnmanagedTargetFieldCountValidated(JsonObject config, KumiryoTemplate template) =>
+        Modules.Sum(module => CountUnmanagedTargetFields(config[module.Key], template.Settings[module.Key]));
     private static int CountUnmanagedTargetFields(JsonNode? target, JsonNode? desired)
     {
         if (target is not JsonObject targetObject || desired is not JsonObject desiredObject) return 0;
@@ -269,7 +286,10 @@ public static class KumiryoConfigPlan
         : 1;
     public static int PolicyPreservedArrayCount(JsonObject config, KumiryoTemplate template)
     {
-        Validate(template);
+        Validate(template); return PolicyPreservedArrayCountValidated(config, template);
+    }
+    private static int PolicyPreservedArrayCountValidated(JsonObject config, KumiryoTemplate template)
+    {
         int rules = template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } ? 1 : 0;
         return rules + PreservedDnsSelections(config, template).Count();
     }
