@@ -35,6 +35,8 @@ public sealed class KumiryoPreview
     public List<KumiryoCheck> Checks { get; set; } = [];
     public List<string> Blocks { get; set; } = [];
     public int Rules { get; set; }
+    public int? UnmanagedTargetFieldCount { get; set; }
+    public int? PolicyPreservedArrayCount { get; set; }
     public bool NeedsAdministrator { get; set; }
     public bool CanApply => Blocks.Count == 0 && !NeedsAdministrator;
 }
@@ -43,7 +45,7 @@ public sealed class KumiryoOperation
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string OwnerSid { get; set; } = Contract.Sid;
-    public string DeviceId { get; set; } = Contract.DeviceId;
+    public string DeviceId { get; set; } = KumiryoConfiguration.OperationDeviceId;
     public string Kind { get; set; } = "apply";
     public string RestoreId { get; set; } = "";
     public KumiryoTarget Target { get; set; } = new();
@@ -61,6 +63,19 @@ public sealed class KumiryoReport
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public string Phase { get; set; } = "等待执行";
     public int Progress { get; set; }
+    internal const string DnsReviewPhase = "DNS 选择待核对";
+    internal const string DnsAcceptedPhase = "已确认保留当前 DNS";
+    private bool IsDnsReview => Finished && Written && BackupReady && WriteStarted && !Restored &&
+        !Success && !FileComplete && !RuntimeComplete &&
+        Checks.Any(x => x is { Name: "DNS 选择保留", State: "待核对" });
+
+    // Use the existing phase and audit trail so older reports stay readable.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool NeedsDnsReview => IsDnsReview && Phase == DnsReviewPhase;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool BlocksNextOperation => !Finished || BackupReady && WriteStarted && !Success && !Restored &&
+        !(IsDnsReview && Phase == DnsAcceptedPhase && Events.Any(x => x.Phase == DnsAcceptedPhase));
+
     public bool Finished { get; set; }
     public bool Success { get; set; }
     public bool FileComplete { get; set; }
@@ -150,7 +165,13 @@ public static class KumiryoConfigPlan
             style.Remove("type");
         }
     }
-    public static void Validate(KumiryoTemplate template)
+    public static void Validate(KumiryoTemplate template) => ValidateStructure(template, historicalRecord: false);
+
+    // The old request is evidence for recovery only. Recovery uses encrypted before/after
+    // images and RestoreBetween, never the request template as a merge source.
+    internal static void ValidateRecoveryRecord(KumiryoTemplate template) => ValidateStructure(template, historicalRecord: true);
+
+    private static void ValidateStructure(KumiryoTemplate template, bool historicalRecord)
     {
         if (template.Schema != 1 || template.Name.Length > 100 || template.SourceVersion.Length > 40) throw new InvalidDataException("模板版本或元数据无效。");
         if (template.Settings.Count != Modules.Length || Modules.Any(x => !template.Settings.ContainsKey(x.Key))) throw new InvalidDataException("模板必须完整包含九个设置模块，且不能携带订阅或账号字段。");
@@ -160,6 +181,9 @@ public static class KumiryoConfigPlan
             bool valid = m.Key == "overrideDns" ? node is JsonValue value && value.TryGetValue<bool>(out _) : m.Key == "globalAddedRules" ? node is JsonArray : node is JsonObject;
             if (!valid) throw new InvalidDataException("模板模块类型不正确：" + m.Name);
         }
+        if (!historicalRecord && template.PreserveDnsSelection && template.Settings["patchClashConfig"] is JsonObject patch &&
+            patch.TryGetPropertyValue("dns", out var dns) && dns is not JsonObject)
+            throw new InvalidDataException("保留 DNS 选择时，模板中的 dns 必须是对象或省略，不能清空。");
         if (template.Settings["globalAddedRules"] is JsonArray rules)
         {
             if (rules.Count > 5000) throw new InvalidDataException("规则数量超出上限。");
@@ -214,19 +238,89 @@ public static class KumiryoConfigPlan
     public static List<KumiryoDifference> Differences(JsonObject config, KumiryoTemplate template)
     {
         Validate(template); var list = new List<KumiryoDifference>();
-        foreach (var module in Modules) Diff(config[module.Key], DesiredModule(config, template, module.Key), "/" + module.Key, list);
+        foreach (var module in Modules)
+        {
+            string path = "/" + module.Key;
+            var desired = DesiredModule(config, template, module.Key);
+            if (!config.ContainsKey(module.Key)) list.Add(new(path, "未设置", DescribePresent(desired)));
+            else if (config[module.Key] is null && desired is not null) list.Add(new(path, "显式空值", Describe(desired)));
+            else if (config[module.Key] is not null && desired is null) list.Add(new(path, Describe(config[module.Key]), "显式空值"));
+            else Diff(config[module.Key], desired, path, list);
+        }
         return list;
     }
+    public static int UnmanagedTargetFieldCount(JsonObject config, KumiryoTemplate template)
+    {
+        Validate(template);
+        return Modules.Sum(module => CountUnmanagedTargetFields(config[module.Key], template.Settings[module.Key]));
+    }
+    private static int CountUnmanagedTargetFields(JsonNode? target, JsonNode? desired)
+    {
+        if (target is not JsonObject targetObject || desired is not JsonObject desiredObject) return 0;
+        int count = 0;
+        foreach (var (key, value) in targetObject)
+            count += desiredObject.ContainsKey(key)
+                ? CountUnmanagedTargetFields(value, desiredObject[key])
+                : CountValueFields(value);
+        return count;
+    }
+    private static int CountValueFields(JsonNode? value) => value is JsonObject obj
+        ? obj.Count == 0 ? 1 : obj.Sum(pair => CountValueFields(pair.Value))
+        : 1;
+    public static int PolicyPreservedArrayCount(JsonObject config, KumiryoTemplate template)
+    {
+        Validate(template);
+        int rules = template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } ? 1 : 0;
+        return rules + PreservedDnsSelections(config, template).Count();
+    }
+    private static IEnumerable<(string Key, JsonArray Addresses)> PreservedDnsSelections(JsonObject config, KumiryoTemplate template)
+    {
+        // Omitted fields already survive object merging and count only as unmanaged fields.
+        if (!template.PreserveDnsSelection || config["patchClashConfig"] is not JsonObject patch ||
+            patch["dns"] is not JsonObject current || template.Settings["patchClashConfig"]?["dns"] is not JsonObject proposed)
+            yield break;
+        foreach (string key in DnsSelectionKeys)
+            if (proposed.ContainsKey(key) && current[key] is JsonArray { Count: > 0 } addresses)
+                yield return (key, addresses);
+    }
+    internal static bool PreservedDnsUnchanged(JsonObject before, JsonObject actual, KumiryoTemplate template)
+    {
+        if (!template.PreserveDnsSelection || before["patchClashConfig"] is not JsonObject patch ||
+            patch["dns"] is not JsonObject original) return true;
+        var dns = (actual["patchClashConfig"] as JsonObject)?["dns"] as JsonObject;
+        return DnsSelectionKeys.All(key => original[key] is not JsonArray { Count: > 0 } addresses ||
+            JsonNode.DeepEquals(addresses, dns?[key]));
+    }
+
     private static void Diff(JsonNode? old, JsonNode? next, string path, List<KumiryoDifference> output)
     {
         if (old is JsonObject a && next is JsonObject b)
         {
-            foreach (var (key, value) in b) Diff(a[key], value, path + "/" + Escape(key), output);
+            foreach (var (key, value) in b)
+            {
+                string child = path + "/" + Escape(key);
+                if (!a.ContainsKey(key))
+                {
+                    output.Add(new(child, "未设置", DescribePresent(value)));
+                    continue;
+                }
+                var existing = a[key];
+                if (existing is null && value is not null) output.Add(new(child, "显式空值", Describe(value)));
+                else if (existing is not null && value is null) output.Add(new(child, Describe(existing), "显式空值"));
+                else Diff(existing, value, child, output);
+            }
         }
-        else if (!JsonNode.DeepEquals(old, next)) output.Add(new(path, Describe(old), Describe(next)));
+        else if (!JsonNode.DeepEquals(old, next))
+        {
+            string after = old is JsonArray beforeArray && next is JsonArray afterArray && beforeArray.Count == afterArray.Count
+                ? $"列表（{afterArray.Count} 项；元素内容不同）"
+                : Describe(next);
+            output.Add(new(path, Describe(old), after));
+        }
     }
     public static JsonObject Merge(JsonObject preferences, KumiryoTemplate template)
     {
+        Validate(template);
         var copy = (JsonObject)preferences.DeepClone(); var config = Settings(copy);
         foreach (var module in Modules) config[module.Key] = MergeNode(config[module.Key], DesiredModule(config, template, module.Key));
         copy["flutter.config"] = config.ToJsonString(); return copy;
@@ -236,16 +330,14 @@ public static class KumiryoConfigPlan
         if (key == "globalAddedRules" && template.PreserveExistingRules && config[key] is JsonArray { Count: > 0 })
             return config[key];
         var desired = template.Settings[key];
-        if (key != "patchClashConfig" || !template.PreserveDnsSelection ||
-            config[key] is not JsonObject currentPatch || currentPatch["dns"] is not JsonObject currentDns ||
-            desired is not JsonObject patch || patch["dns"] is not JsonObject)
-            return desired;
-        var copy = (JsonObject)patch.DeepClone();
-        var dns = (JsonObject)copy["dns"]!;
-        foreach (string name in DnsSelectionKeys)
-            if (currentDns[name] is JsonArray { Count: > 0 } addresses)
-                dns[name] = addresses.DeepClone();
-        return copy;
+        if (key != "patchClashConfig" || !template.PreserveDnsSelection) return desired;
+        JsonObject? copy = null;
+        foreach (var (name, addresses) in PreservedDnsSelections(config, template))
+        {
+            copy ??= (JsonObject)desired!.DeepClone();
+            copy["dns"]![name] = addresses.DeepClone();
+        }
+        return copy ?? desired;
     }
     private static JsonNode? MergeNode(JsonNode? old, JsonNode? next)
     {
@@ -272,8 +364,7 @@ public static class KumiryoConfigPlan
         {
             string module = Parts(delta.Path)[0];
             var desired = new JsonObject { [module] = DesiredModule(original, template, module)?.DeepClone() };
-            var wanted = At(desired, delta.Path);
-            if (!JsonNode.DeepEquals(At(config, delta.Path), wanted)) throw new InvalidOperationException("设置已在注入后发生其他变化，已停止恢复，避免覆盖。");
+            if (!SameAt(config, desired, delta.Path)) throw new InvalidOperationException("设置已在注入后发生其他变化，已停止恢复，避免覆盖。");
         }
         foreach (var delta in Differences(original, template)) SetAt(config, delta.Path, At(original, delta.Path), Exists(original, delta.Path));
         copy["flutter.config"] = config.ToJsonString(); return copy;
@@ -303,6 +394,7 @@ public static class KumiryoConfigPlan
         else if (!JsonNode.DeepEquals(before, after)) output.Add(path);
     }
     private static string Escape(string key) => key.Replace("~", "~0").Replace("/", "~1");
+    private static string DescribePresent(JsonNode? node) => node is null ? "显式空值" : Describe(node);
     private static string[] Parts(string pointer) => pointer.Split('/').Skip(1).Select(x => x.Replace("~1", "/").Replace("~0", "~")).ToArray();
     private static JsonNode? At(JsonObject root, string pointer)
     {

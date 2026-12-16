@@ -3,8 +3,9 @@
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  xmlns:local="using:TunHotspot"
  xmlns:automation="using:Microsoft.UI.Xaml.Automation">
- <ScrollViewer HorizontalScrollBarVisibility="Disabled">
-  <StackPanel Padding="24,8,24,24" Spacing="16" MaxWidth="1200" HorizontalAlignment="Stretch">
+ <ScrollViewer HorizontalScrollBarVisibility="Disabled" HorizontalScrollMode="Disabled">
+  <Grid HorizontalAlignment="Stretch">
+  <StackPanel Padding="24,8,24,24" Spacing="16" MaxWidth="1200" HorizontalAlignment="Center">
    <TextBlock Text="Kumiryo 配置" FontSize="28" FontWeight="SemiBold"/>
    <TextBlock Text="先检查模板与持久设置，再预览需要应用的变更。账号、订阅和登录信息保留。" TextWrapping="Wrap" Opacity="0.75"/>
    <InfoBar x:Name="Notice" IsOpen="False" IsClosable="True"/>
@@ -53,7 +54,7 @@
      <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <TextBox x:Name="PreferencesPath" IsReadOnly="True"/><Button x:Name="ChoosePreferences" Grid.Column="1" Content="选择文件" Click="ChoosePreferences_Click"/>
      </Grid>
-     <Expander Header="完整迁移模板（不含账号、登录凭据和订阅）" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+     <Expander x:Name="TemplateJsonExpander" Header="完整迁移模板（不含账号、登录凭据和订阅）" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Expanding="TemplateJsonExpander_Expanding">
       <TextBox x:Name="TemplateJson" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" MaxHeight="260" ScrollViewer.HorizontalScrollBarVisibility="Auto"/>
      </Expander>
     </StackPanel>
@@ -68,5 +69,6 @@
     </StackPanel>
    </Expander>
   </StackPanel>
+  </Grid>
  </ScrollViewer>
 </UserControl>

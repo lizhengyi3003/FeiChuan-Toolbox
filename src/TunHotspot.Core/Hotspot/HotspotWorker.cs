@@ -9,12 +9,22 @@ public sealed record HotspotSnapshot(bool TunConnected,string State,uint Clients
 {
     public bool IsOn=>State=="On";
     public bool IsTransitioning=>State=="InTransition";
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanStart => TunConnected && State == "Off";
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsSharing => TunConnected && IsOn;
+    public bool MatchesRequest(bool start) => start ? IsSharing : State == "Off";
 }
 public sealed record HotspotReply(bool Success,HotspotSnapshot? Snapshot=null,string? Error=null);
 
 // A driver/COM fail-fast stays in this owned worker, outside the WinUI process.
 public static class HotspotWorker
 {
+    // The client serializes requests and holds this event until it drains the start reply.
+    internal static readonly NamedWaitHandleOptions CancelOptions = new() { CurrentUserOnly = true, CurrentSessionOnly = true };
+    internal static string CancelStartName(int parentPid, int workerPid) =>
+        $"TunHotspot.CancelStart.{parentPid}.{workerPid}";
+
     public static async Task<int> Run(int parentPid,long parentStarted)
     {
         using var parent=Process.GetProcessById(parentPid);
@@ -27,8 +37,22 @@ public static class HotspotWorker
             HotspotReply reply;
             try
             {
-                switch(command){case "read":break;case "start":await controller.Start();break;case "stop":await controller.Stop();break;case "keepalive":await controller.KeepAlive();break;default:throw new InvalidDataException("未知热点请求。");}
+                switch (command)
+                {
+                    case "read": break;
+                    case "start":
+                        using (var cancel = EventWaitHandle.OpenExisting(CancelStartName(parentPid, Environment.ProcessId), CancelOptions))
+                            await controller.Start(cancel);
+                        break;
+                    case "stop": await controller.Stop(); break;
+                    case "keepalive": await controller.KeepAlive(); break;
+                    default: throw new InvalidDataException("未知热点请求。");
+                }
                 reply=new(true,controller.Read());
+            }
+            catch (OperationCanceledException) when (command == "start")
+            {
+                reply = new(false, Error: "已取消热点开启请求。");
             }
             catch(Exception ex){log.Record("热点工作进程："+command,ex,command=="read");reply=new(false,Error:DiagnosticLog.Clean(ex.Message));}
             await Console.Out.WriteLineAsync(Contract.Encode(reply));await Console.Out.FlushAsync();
@@ -90,25 +114,37 @@ internal sealed class HotspotController(DiagnosticLog log)
             throw new InvalidOperationException("Windows 仍报告热点空闲超时已开启。");
     }
 
-    public async Task Start()
+    internal static bool CheckStart(HotspotSnapshot state, WaitHandle cancel)
     {
+        if (cancel.WaitOne(0)) throw new OperationCanceledException();
+        if (state.IsSharing) return false;
+        if (!state.CanStart) throw new InvalidOperationException("无法确认当前 TUN 和热点状态，请稍后重新核对。");
+        return true;
+    }
+
+    public async Task Start(EventWaitHandle cancel)
+    {
+        if (cancel.WaitOne(0)) throw new OperationCanceledException();
         var tun = Tun() ?? throw new InvalidOperationException("请先在 Kumiryo 中开启 TUN。");
         // A TUN profile can be recreated while retaining the same adapter ID.
         _manager = null;
         var manager = Manager(tun);
-        var initial = Observe(Snapshot(manager));
-        if (initial.IsOn) return;
-        if (initial.IsTransitioning) throw new InvalidOperationException("热点仍在切换，请稍后重新核对状态。");
+        if (!CheckStart(Observe(Snapshot(manager)), cancel)) return;
         await KeepAlive();
+        if (Tun()?.Id != tun.Id) throw new InvalidOperationException("Kumiryo TUN 已断开或切换，已暂停开启热点。");
+        if (!CheckStart(Observe(Snapshot(manager)), cancel)) return;
+        // Drain an accepted WinRT write before a queued manual stop can run.
         var result = await manager.StartTetheringAsync();
         log.Event("热点", result.Status == TetheringOperationStatus.Success ? "信息" : "警告",
             "Windows 热点开启结果", result.Status.ToString());
         Ensure(result);
+        if (cancel.WaitOne(0)) throw new OperationCanceledException();
         await KeepAlive();
         int stable=0;
         for(int i=0;i<8;i++)
         {
-            await Task.Delay(1000);
+            // This worker processes one command at a time. Wake promptly for a queued stop.
+            if (cancel.WaitOne(1000)) throw new OperationCanceledException();
             if (Tun()?.Id != tun.Id)
             {
                 Observe(new(false, "Unavailable", 0), duringStart: true);
@@ -142,8 +178,9 @@ public sealed class HotspotWorkerClient(string enginePath,string logRoot):IDispo
     private Task? _shutdown;
     private Process? _worker;
     private DateTimeOffset _nextStart;
-    public async Task<HotspotSnapshot> Send(string command)
+    public async Task<HotspotSnapshot> Send(string command, CancellationToken cancelStart = default)
     {
+        if (cancelStart.CanBeCanceled && command != "start") throw new ArgumentException("只允许取消开启请求。", nameof(cancelStart));
         if(command is not ("read" or "start" or "stop" or "keepalive"))throw new InvalidDataException("未知热点请求。");
         CancellationToken stop;
         lock (_lifecycleGate)
@@ -151,9 +188,11 @@ public sealed class HotspotWorkerClient(string enginePath,string logRoot):IDispo
             ObjectDisposedException.ThrowIf(_shutdown is not null, this);
             stop = _stop.Token;
         }
-        await _gate.WaitAsync(stop).ConfigureAwait(false);
+        using var queued = cancelStart.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(stop, cancelStart) : null;
+        await _gate.WaitAsync(queued?.Token ?? stop).ConfigureAwait(false);
         try
         {
+            cancelStart.ThrowIfCancellationRequested();
             stop.ThrowIfCancellationRequested();
             if(_worker is null||_worker.HasExited)
             {
@@ -166,6 +205,12 @@ public sealed class HotspotWorkerClient(string enginePath,string logRoot):IDispo
                 _worker.ErrorDataReceived+=(_,e)=>{if(e.Data is not null)new DiagnosticLog(logRoot).Event("热点","警告","热点工作进程诊断",e.Data);};_worker.BeginErrorReadLine();
                 new DiagnosticLog(logRoot).Event("热点","信息","热点隔离进程已启动",$"PID={_worker.Id}；只读状态恢复不会开启热点。");
             }
+            using var cancel = command == "start"
+                ? new EventWaitHandle(false, EventResetMode.ManualReset,
+                    HotspotWorker.CancelStartName(Environment.ProcessId, _worker.Id), HotspotWorker.CancelOptions)
+                : null;
+            using var registration = cancelStart.Register(() => cancel?.Set());
+            cancelStart.ThrowIfCancellationRequested();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
             timeout.CancelAfter(TimeSpan.FromSeconds(command=="read"?12:50));
             await _worker.StandardInput.WriteLineAsync(command.AsMemory(), timeout.Token).ConfigureAwait(false);
@@ -174,8 +219,14 @@ public sealed class HotspotWorkerClient(string enginePath,string logRoot):IDispo
             if(line is null)throw new IOException("热点工作进程意外退出。工具箱仍在运行；可稍后重新读取热点状态。");
             if(line.Length>65536)throw new InvalidDataException("热点响应过大。");
             var reply=Contract.Decode<HotspotReply>(line);
+            cancelStart.ThrowIfCancellationRequested();
             if(!reply.Success)throw new InvalidOperationException(reply.Error??"热点操作失败。");
             return reply.Snapshot??throw new InvalidDataException("热点响应缺少状态。");
+        }
+        catch (OperationCanceledException ex) when (cancelStart.IsCancellationRequested && ex.CancellationToken == cancelStart)
+        {
+            // Cancellation is checked before dispatch and only after the matching reply.
+            throw;
         }
         catch (Exception ex) when (stop.IsCancellationRequested && ex is IOException or OperationCanceledException)
         {
