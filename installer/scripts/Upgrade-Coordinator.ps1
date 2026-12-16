@@ -224,7 +224,8 @@ function Owned-Processes {
      }
      $step='owner'
      $owner=Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid
-     if($owner.ReturnValue -ne 0 -or -not $owner.Sid){throw '进程仍在运行但无法确认所有者，已停止。'}
+     if($owner.ReturnValue -ne 0){throw ('进程所有者查询返回非零状态（ReturnValue={0}），已停止。' -f $owner.ReturnValue)}
+     if(-not $owner.Sid){throw '进程仍在运行但未返回所有者 SID，已停止。'}
      if($owner.Sid -ne $sid){throw '其他账户的工具箱正在使用此目录，已停止。'}
      $step='role'
      $arguments=[ToolboxUpgradeNative]::Args($candidate.CommandLine)

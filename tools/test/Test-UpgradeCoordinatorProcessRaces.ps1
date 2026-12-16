@@ -157,8 +157,8 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
    'enumeration-denied' {Reject {Owned-Processes} '步骤=enumerate';Assert ($script:scan -eq 1) 'Enumeration denial was retried.'}
    'owner-probe-error' {Reject {Owned-Processes} 'unverifiable exit';Assert ($script:lastFailure -match 'WBEM=0x80041002') 'Original owner error was lost when exit verification failed.';Assert ($script:scan -eq 1) 'Unverifiable exit was ignored.'}
    'other-owner' {Reject {Owned-Processes} '其他账户'}
-   'empty-owner' {Reject {Owned-Processes} '无法确认所有者'}
-   'owner-status' {Reject {Owned-Processes} '无法确认所有者'}
+   'empty-owner' {Reject {Owned-Processes} '未返回所有者 SID';Assert ($script:lastFailure -notmatch 'ReturnValue=') 'Empty SID was conflated with a failed native return code.'}
+   'owner-status' {Reject {Owned-Processes} 'ReturnValue=2';Assert ($script:scan -eq 1) 'A nonzero owner return code was ignored or retried.';Assert ($script:lastFailure -notmatch '未返回所有者 SID') 'Native return status was conflated with an empty SID.'}
    'unknown-path' {Reject {Owned-Processes} '路径不可核对'}
    'changed-path' {Reject {Owned-Processes} '路径或启动时间';Assert ($script:ownerCalls -eq 0) 'Changed identity continued to owner use.'}
    'pid-reuse' {Reject {Owned-Processes} '可能复用 PID';Assert ($script:ownerCalls -eq 0) 'PID reuse retained a stale owner.'}

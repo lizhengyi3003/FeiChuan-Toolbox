@@ -28,6 +28,10 @@ jobs:
           persist-credentials: false
       - name: Structure and documentation
         run: ./tools/test/Test-Repository.ps1
+      - name: Installer process race checks (Windows PowerShell 5.1)
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -File ./tools/test/Test-UpgradeCoordinatorProcessRaces.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Installer process race checks failed.' }
       - name: Workflow validation
         run: ./tools/security/Test-Workflows.ps1
       - name: Release note regression checks
