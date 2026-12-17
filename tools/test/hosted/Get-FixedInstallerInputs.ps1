@@ -91,15 +91,17 @@ function Read-Meta([string]$path){Get-Content -LiteralPath $path -Raw -Encoding 
 function Assert-ImmutableRelease($release){
  if($null -eq $release -or $release.immutable -isnot [bool] -or -not $release.immutable){throw 'Fixed official release is not immutable'}
 }
-function Resolve-CanonicalPortableAppRoot([string]$archiveRoot){
+function Resolve-CanonicalPortableAppRoot([string]$archiveRoot,[ValidateSet('app','archive-root')][string]$layout='app'){
  $root=[IO.Path]::GetFullPath($archiveRoot)
- $app=Join-Path $root 'app'
+ $app=if($layout -ceq 'app'){Join-Path $root 'app'}else{$root}
  $manifest=Join-Path $app 'files.sha256'
  $release=Join-Path $app 'release.json'
  $executable=Join-Path $app 'TunHotspot.exe'
  $manifests=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'files.sha256')
  if($manifests.Count -ne 1 -or [IO.Path]::GetFullPath($manifests[0].FullName) -cne [IO.Path]::GetFullPath($manifest) -or -not(Test-Path -LiteralPath $release -PathType Leaf) -or -not(Test-Path -LiteralPath $executable -PathType Leaf)){throw 'Official portable must contain the canonical app inventory root'}
- return [pscustomobject]@{Root=$app;AppRootEntry='app';ManifestPath=$manifest;ManifestEntry='app/files.sha256';ReleaseEntry='app/release.json';ExecutableEntry='app/TunHotspot.exe'}
+ $entry=if($layout -ceq 'app'){'app'}else{'.'}
+ $prefix=if($layout -ceq 'app'){'app/'}else{''}
+ return [pscustomobject]@{Root=$app;Layout=$layout;AppRootEntry=$entry;ManifestPath=$manifest;ManifestEntry=($prefix+'files.sha256');ReleaseEntry=($prefix+'release.json');ExecutableEntry=($prefix+'TunHotspot.exe')}
 }
 function Under([string]$root,[string]$relative){
  if($relative -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))'){throw 'Unsafe archive/manifest name'}
@@ -158,7 +160,7 @@ try{
  Download-Official 'https://api.github.com/repos/lizhengyi3003/FeiChuan-Toolbox/actions/artifacts/17009443170/zip' $archive 744082323 $archiveHash
  $unpacked=Join-Path $taskRoot 'candidate'
  Expand-VerifiedZip $archive $unpacked $true
- $candidatePortableRoot=Resolve-CanonicalPortableAppRoot $unpacked
+ $candidatePortableRoot=Resolve-CanonicalPortableAppRoot $unpacked 'app'
  $provenance=Read-Meta (Join-Path $unpacked 'candidate-provenance.json')
  if($provenance.official -ne $false -or $provenance.sourceCommit -cne $candidate -or $provenance.sourceTree -cne $tree -or $provenance.runId -ne '49817531982' -or $provenance.runAttempt -ne '1' -or @($provenance.files).Count -ne 741){throw 'Candidate provenance contract differs'}
  $listed=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -195,14 +197,14 @@ try{
  Download-Official $portable.url $oldArchive 198623429 $portableHash
  $oldExtract=Join-Path $media 'previous-portable'
  Expand-VerifiedZip $oldArchive $oldExtract $false
- $oldPortableRoot=Resolve-CanonicalPortableAppRoot $oldExtract
+ $oldPortableRoot=Resolve-CanonicalPortableAppRoot $oldExtract 'archive-root'
  $oldApp=$oldPortableRoot.Root
  $oldMeta=Read-Meta (Join-Path $oldApp 'release.json')
  if($oldMeta.version -cne '1.6.7' -or $oldMeta.sourceCommit -cne $previousSource -or $oldMeta.sourceDirty -ne $false -or $oldMeta.runtimeIdentifier -cne 'win-x64'){throw 'Official portable source differs'}
  # These functions only define pure inventory checks; no runtime/installer action is invoked.
  . (Join-Path $PSScriptRoot 'FixedInstaller.Common.ps1')
  $inventories=@()
- foreach($definition in @(@{Version='1.6.8';Source=$candidate;Root=$app;Origin='Actions:49817531982/artifact:17009443170';Archive=$archiveHash},@{Version='1.6.7';Source=$previousSource;Root=$oldApp;Origin='Release:471869720/asset:844119432';Archive=$portableHash})){
+ foreach($definition in @(@{Version='1.6.8';Source=$candidate;Root=$app;Layout='app';Origin='Actions:49817531982/artifact:17009443170';Archive=$archiveHash},@{Version='1.6.7';Source=$previousSource;Root=$oldApp;Layout='archive-root';Origin='Release:471869720/asset:844119432';Archive=$portableHash})){
   $manifest=Join-Path $definition.Root 'files.sha256'
   $manifestHash=(Get-FileHash -LiteralPath $manifest).Hash.ToLowerInvariant()
   if($definition.Version -eq '1.6.8' -and $manifestHash -cne 'd536a9d12fcca08693ba361523f7c96a16f14157615e0bb06dca39fc18815497'){throw 'Fixed candidate manifest differs'}
@@ -210,14 +212,13 @@ try{
   $distributionFiles=@(Get-ChildItem -LiteralPath $definition.Root -File -Recurse)
   if($distributionFiles.Count -ne 731 -or -not(@($trusted.Entries.Path) -ccontains 'TunHotspot.exe') -or -not(@($trusted.Entries.Path) -ccontains 'release.json')){throw 'Distribution has unlisted files or lacks required inventory entries'}
   if($definition.Version -eq '1.6.7' -and @(Get-ChildItem -LiteralPath $oldApp -File -Recurse).Count -ne 731){throw 'Official ZIP application root inventory differs'}
-  $archiveRoot=if($definition.Version -eq '1.6.7'){$oldExtract}else{$unpacked}
-  $inventories+=@{Version=$definition.Version;Source=$definition.Source;Root=$definition.Root;AppRootEntry='app';Origin=$definition.Origin;ArchiveSHA256=$definition.Archive;ManifestBytes=$trusted.ManifestBytes;ManifestSHA256=$trusted.ManifestSHA256;ManifestRelativePath='files.sha256';ManifestEntry='app/files.sha256';ReleaseEntry='app/release.json';ExecutableEntry='app/TunHotspot.exe';Count=$trusted.Count}
+  $inventories+=@{Version=$definition.Version;Source=$definition.Source;Root=$definition.Root;Layout=$definition.Layout;AppRootEntry=(if($definition.Layout -eq 'app'){ 'app' }else{ '.' });Origin=$definition.Origin;ArchiveSHA256=$definition.Archive;ManifestBytes=$trusted.ManifestBytes;ManifestSHA256=$trusted.ManifestSHA256;ManifestRelativePath='files.sha256';ManifestEntry=(if($definition.Layout -eq 'app'){ 'app/files.sha256' }else{ 'files.sha256' });ReleaseEntry=(if($definition.Layout -eq 'app'){ 'app/release.json' }else{ 'release.json' });ExecutableEntry=(if($definition.Layout -eq 'app'){ 'app/TunHotspot.exe' }else{ 'TunHotspot.exe' });Count=$trusted.Count}
  }
  $coordinator=Join-Path $env:HARNESS_ROOT 'installer/scripts/Upgrade-Coordinator.ps1'
  $originalBlob=git rev-parse ($candidate+':installer/scripts/Upgrade-Coordinator.ps1')
  if((git hash-object --path=installer/scripts/Upgrade-Coordinator.ps1 $coordinator) -cne $originalBlob -or (Get-FileHash -LiteralPath $coordinator).Hash.ToLowerInvariant() -cne '192abc071ac6ec22d06b43ae80d8fe889ee3f73b8a2de0e0ec1d9bfd0967b6a0'){throw 'Coordinator changed in harness checkout or checkout line endings differ'}
- [ordered]@{sourceCommit=$candidate;sourceTree=$tree;sourceDirty=$false;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;artifactId=17009443170;archiveDigest=$archiveHash;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;candidateInstaller=$installer;candidateInstallerBytes=157687215;candidateInstallerSHA256='54e9370fe4e2ba819f609ddce0028a897bb241465ad46351ba473da4192b4183';previousInstaller=(Join-Path $media 'previous-setup.exe');previousInstallerBytes=157707280;previousInstallerSHA256='88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81';coordinator=$coordinator;coordinatorSHA256='192abc071ac6ec22d06b43ae80d8fe889ee3f73b8a2de0e0ec1d9bfd0967b6a0';originalPublishedSource=$previousSource;officialReleaseImmutable=$true;portableAppRoot='app';portableManifestEntry='app/files.sha256';portableReleaseEntry='app/release.json';portableExecutableEntry='app/TunHotspot.exe';runId=($env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT);officialCandidate=$false;acquisitionComplete=$true} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $taskRoot 'inputs.json') -Encoding utf8
- [ordered]@{candidateSource=$candidate;sourceTree=$tree;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;candidateAttempt=1;artifactId=17009443170;archiveSHA256=$archiveHash;apiDigest=$asset.digest;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;previousRelease=471869720;previousAsset=844119433;previousPortableAsset=844119432;previousPortableSHA256=$portableHash;officialReleaseImmutable=$true;portableAppRoot='app';portableManifestEntry='app/files.sha256';portableReleaseEntry='app/release.json';portableExecutableEntry='app/TunHotspot.exe';downloads='official GitHub Actions/Release only; no local product upload or build';networkDisabled=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $output 'acquisition.json') -Encoding utf8
+ [ordered]@{sourceCommit=$candidate;sourceTree=$tree;sourceDirty=$false;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;artifactId=17009443170;archiveDigest=$archiveHash;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;candidateInstaller=$installer;candidateInstallerBytes=157687215;candidateInstallerSHA256='54e9370fe4e2ba819f609ddce0028a897bb241465ad46351ba473da4192b4183';previousInstaller=(Join-Path $media 'previous-setup.exe');previousInstallerBytes=157707280;previousInstallerSHA256='88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81';coordinator=$coordinator;coordinatorSHA256='192abc071ac6ec22d06b43ae80d8fe889ee3f73b8a2de0e0ec1d9bfd0967b6a0';originalPublishedSource=$previousSource;officialReleaseImmutable=$true;candidatePortableLayout='app';candidatePortableManifestEntry='app/files.sha256';candidatePortableReleaseEntry='app/release.json';candidatePortableExecutableEntry='app/TunHotspot.exe';previousPortableLayout='archive-root';previousPortableManifestEntry='files.sha256';previousPortableReleaseEntry='release.json';previousPortableExecutableEntry='TunHotspot.exe';runId=($env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT);officialCandidate=$false;acquisitionComplete=$true} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $taskRoot 'inputs.json') -Encoding utf8
+ [ordered]@{candidateSource=$candidate;sourceTree=$tree;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;candidateAttempt=1;artifactId=17009443170;archiveSHA256=$archiveHash;apiDigest=$asset.digest;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;previousRelease=471869720;previousAsset=844119433;previousPortableAsset=844119432;previousPortableSHA256=$portableHash;officialReleaseImmutable=$true;candidatePortableLayout='app';candidatePortableManifestEntry='app/files.sha256';candidatePortableReleaseEntry='app/release.json';candidatePortableExecutableEntry='app/TunHotspot.exe';previousPortableLayout='archive-root';previousPortableManifestEntry='files.sha256';previousPortableReleaseEntry='release.json';previousPortableExecutableEntry='TunHotspot.exe';downloads='official GitHub Actions/Release only; no local product upload or build';networkDisabled=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $output 'acquisition.json') -Encoding utf8
 }catch{
  # Do not serialize headers, request objects, bearer values or signed download URLs.
  [ordered]@{success=$false;stage='acquisition';exceptionType=$_.Exception.GetType().FullName;message='Fixed input acquisition/validation failed; no installer run';hresult=$_.Exception.HResult} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'acquisition-failure.json') -Encoding utf8
