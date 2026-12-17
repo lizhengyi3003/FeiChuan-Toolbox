@@ -88,13 +88,13 @@ try{
  foreach($definition in $verifiedInputs.trustedInventories){
   Assert-Fixture ($definition.Version -cin @('1.6.7','1.6.8') -and -not $script:TrustedInventories.ContainsKey($definition.Version)) 'Unexpected/duplicate trusted inventory'
   $expectedSource=if($definition.Version -eq '1.6.8'){$script:Expected.sourceCommit}else{$script:Expected.previous.sourceCommit}
-  $expectedRoot=if($definition.Version -eq '1.6.8'){Join-Path $script:TaskRoot 'candidate/app'}else{Join-Path $script:TaskRoot 'media/previous-portable'}
+  $expectedRoot=if($definition.Version -eq '1.6.8'){Join-Path $script:TaskRoot 'candidate/app'}else{Join-Path $script:TaskRoot 'media/previous-portable/app'}
   $full=[IO.Path]::GetFullPath($definition.Root)
   Assert-Fixture ($definition.Source -ceq $expectedSource -and $definition.Count -eq 730) 'Trusted inventory version/source differs'
   if($definition.Version -eq '1.6.8'){
    Assert-Fixture ($full.Equals([IO.Path]::GetFullPath($expectedRoot),[StringComparison]::OrdinalIgnoreCase) -and $definition.ManifestSHA256 -ceq 'd536a9d12fcca08693ba361523f7c96a16f14157615e0bb06dca39fc18815497' -and $definition.ArchiveSHA256 -ceq '9008ba854abf2d740e260cf699dc96056be033c497d5c482410776a2bf8e26fe') 'Candidate inventory origin differs'
   }else{
-   Assert-Fixture ($full.Equals([IO.Path]::GetFullPath($expectedRoot),[StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith(([IO.Path]::GetFullPath($expectedRoot)+'\'),[StringComparison]::OrdinalIgnoreCase)) 'Previous inventory escaped official portable root'
+   Assert-Fixture ($full.Equals([IO.Path]::GetFullPath($expectedRoot),[StringComparison]::OrdinalIgnoreCase)) 'Previous inventory is not the canonical official portable app root'
    Assert-Fixture ($definition.ArchiveSHA256 -ceq '5f7ad8d5d653c1074eed5c124d826a25eb34b30e9d026738aee9019647be3c91') 'Previous inventory origin differs'
   }
   $script:TrustedInventories[$definition.Version]=Get-TrustedInventory $full $definition.ManifestSHA256 $definition.ManifestBytes 730
