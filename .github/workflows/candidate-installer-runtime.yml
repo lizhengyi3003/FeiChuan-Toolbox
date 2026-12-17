@@ -1,0 +1,59 @@
+name: Fixed candidate installer runtime (nonofficial)
+on:
+  push:
+    branches: ['codex/workbench-installer-runtime-ci-47a2866-20261217']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: fixed-installer-runtime-47a2866
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  installer:
+    name: Hosted Windows synthetic installer verification
+    if: github.repository == 'lizhengyi3003/FeiChuan-Toolbox' && github.ref == 'refs/heads/codex/workbench-installer-runtime-ci-47a2866-20261217'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      # runner context is unavailable in jobs.<id>.if. Enforce it before checkout.
+      - name: Require disposable GitHub-hosted Windows and first attempt
+        env:
+          HOSTED_ENVIRONMENT: ${{ runner.environment }}
+          HOSTED_OS: ${{ runner.os }}
+          HOSTED_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if ($env:HOSTED_ENVIRONMENT -cne 'github-hosted' -or $env:HOSTED_OS -cne 'Windows') { throw 'Hosted Windows only.' }
+          if ($env:HOSTED_ATTEMPT -cne '1') { throw 'Reruns require a separately reviewed run; this harness is one-shot.' }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # existing repository pin, v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Acquire and verify original official artifact and previous release
+        timeout-minutes: 8
+        env:
+          HOSTED_READ_TOKEN: ${{ github.token }}
+          HARNESS_SHA: ${{ github.sha }}
+          HOSTED_ENVIRONMENT: ${{ runner.environment }}
+        run: ./tools/test/hosted/Get-FixedInstallerInputs.ps1
+      - name: Verify WMI identity contract, then run synthetic installer cases
+        timeout-minutes: 20
+        env:
+          HARNESS_SHA: ${{ github.sha }}
+          HOSTED_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./tools/test/hosted/Test-FixedInstallerRuntime.ps1
+          if ($LASTEXITCODE -eq 2) { throw 'Partial verification only: required auto-rollback coverage is unsupported. Not release acceptance.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted fixture failed; original evidence retained.' }
+      - name: Publish only synthetic runtime reports and exact log inventory
+        if: always() && runner.environment == 'github-hosted'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # existing repository pin, v4.6.2
+        with:
+          name: nonofficial-installer-runtime-47a2866-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbench-installer-${{ github.run_id }}-${{ github.run_attempt }}/output/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 7
