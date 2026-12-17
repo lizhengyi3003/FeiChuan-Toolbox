@@ -346,22 +346,76 @@ begin
   if Prepared and not Committed then Result := 9;
 end;
 
+function IsAbsoluteWindowsPath(const Path: String): Boolean;
+begin
+  Result := False;
+  if Length(Path) >= 3 then
+    if (Path[2] = ':') and ((Path[3] = '\') or (Path[3] = '/')) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  if Length(Path) >= 2 then
+    Result := (Path[1] = '\') and (Path[2] = '\');
+end;
+
+function TryGetShortcutTarget(const ShortcutPath: String; var TargetPath: String): Boolean;
+var
+  Shell, Folder, Item, Value: Variant;
+  FullShortcutPath, FolderPath, FileName, ItemPath, RawTargetPath: String;
+begin
+  Result := False;
+  TargetPath := '';
+  if not FileExists(ShortcutPath) then Exit;
+  FullShortcutPath := ExpandFileName(ShortcutPath);
+  if not IsAbsoluteWindowsPath(FullShortcutPath) then Exit;
+  FolderPath := ExtractFilePath(FullShortcutPath);
+  FileName := ExtractFileName(FullShortcutPath);
+  if (FolderPath = '') or (FileName = '') then Exit;
+  try
+    Shell := CreateOleObject('Shell.Application');
+    Folder := Shell.Namespace(FolderPath);
+    if VarIsEmpty(Folder) or VarIsNull(Folder) then Exit;
+    Item := Folder.ParseName(FileName);
+    if VarIsEmpty(Item) or VarIsNull(Item) then Exit;
+    if VarIsEmpty(Item.IsLink) or VarIsNull(Item.IsLink) or (not Boolean(Item.IsLink)) then Exit;
+    ItemPath := String(Item.Path);
+    if (ItemPath = '') or (not IsAbsoluteWindowsPath(ItemPath)) then Exit;
+    if CompareText(ExpandFileName(ItemPath), FullShortcutPath) <> 0 then Exit;
+    Value := Item.ExtendedProperty('System.Link.TargetParsingPath');
+    if VarIsEmpty(Value) or VarIsNull(Value) then Exit;
+    RawTargetPath := String(Value);
+    if (RawTargetPath = '') or (not IsAbsoluteWindowsPath(RawTargetPath)) then Exit;
+    TargetPath := ExpandFileName(RawTargetPath);
+    Result := True;
+  except
+    TargetPath := '';
+    Result := False;
+  end;
+end;
+
 procedure RemoveOwnedLegacyShortcut(const ShortcutPath, ExpectedTarget: String);
 var
-  Shell, Shortcut: Variant;
+  ActualTarget, FullExpectedTarget: String;
 begin
   if not FileExists(ShortcutPath) then Exit;
-  try
-    Shell := CreateOleObject('WScript.Shell');
-    Shortcut := Shell.CreateShortcut(ShortcutPath);
-    if CompareText(Shortcut.TargetPath, ExpectedTarget) = 0 then
-    begin
-      if not DeleteFile(ShortcutPath) then Log('Could not remove the owned legacy shortcut: ' + ShortcutPath);
-    end
-    else Log('Kept a legacy-named shortcut with a different target: ' + ShortcutPath);
-  except
+  if not TryGetShortcutTarget(ShortcutPath, ActualTarget) then
+  begin
     Log('Legacy shortcut ownership could not be verified; shortcut was preserved.');
+    Exit;
   end;
+  FullExpectedTarget := ExpandFileName(ExpectedTarget);
+  if not IsAbsoluteWindowsPath(FullExpectedTarget) then
+  begin
+    Log('Legacy shortcut expected target is invalid; shortcut was preserved.');
+    Exit;
+  end;
+  if CompareText(ActualTarget, FullExpectedTarget) = 0 then
+  begin
+    if not DeleteFile(ShortcutPath) then Log('Could not remove the owned legacy shortcut: ' + ShortcutPath);
+  end;
+  if CompareText(ActualTarget, FullExpectedTarget) <> 0 then
+    Log('Kept a legacy-named shortcut with a different target: ' + ShortcutPath);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
