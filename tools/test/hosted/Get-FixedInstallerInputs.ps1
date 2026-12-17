@@ -8,6 +8,12 @@ $script:HarnessRoot=[IO.Path]::GetFullPath($env:HARNESS_ROOT)
 $script:ScriptRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 if(-not $env:HARNESS_ROOT -or -not $script:HarnessRoot.Equals($script:ScriptRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Harness root does not match the executing checkout'}
 Set-Location -LiteralPath $script:HarnessRoot
+$script:AcquisitionStage='candidate-run-api'
+$script:AcquisitionReasonCode='CANDIDATE_RUN_API'
+function Set-AcquisitionStage([ValidateSet('candidate-run-api','candidate-run-identity','candidate-artifact-api','candidate-artifact-metadata','candidate-artifact-download','candidate-zip-layout','candidate-provenance','candidate-inventory','release-api','release-identity','release-asset-identity','release-asset-download','previous-zip-layout','previous-metadata','coordinator-identity','inputs-write')][string]$stage){
+ $reasonCodes=@{'candidate-run-api'='CANDIDATE_RUN_API';'candidate-run-identity'='CANDIDATE_RUN_IDENTITY';'candidate-artifact-api'='CANDIDATE_ARTIFACT_API';'candidate-artifact-metadata'='CANDIDATE_ARTIFACT_METADATA';'candidate-artifact-download'='CANDIDATE_ARTIFACT_DOWNLOAD';'candidate-zip-layout'='CANDIDATE_ZIP_LAYOUT';'candidate-provenance'='CANDIDATE_PROVENANCE';'candidate-inventory'='CANDIDATE_INVENTORY';'release-api'='RELEASE_API';'release-identity'='RELEASE_IDENTITY';'release-asset-identity'='RELEASE_ASSET_IDENTITY';'release-asset-download'='RELEASE_ASSET_DOWNLOAD';'previous-zip-layout'='PREVIOUS_ZIP_LAYOUT';'previous-metadata'='PREVIOUS_METADATA';'coordinator-identity'='COORDINATOR_IDENTITY';'inputs-write'='INPUTS_WRITE'}
+ $script:AcquisitionStage=$stage;$script:AcquisitionReasonCode=$reasonCodes[$stage]
+}
 $reviewedHarnessSHA=$env:REVIEWED_HARNESS_SHA
 $reviewedHarnessTree=$env:REVIEWED_HARNESS_TREE
 if($reviewedHarnessSHA -notmatch '^[0-9a-f]{40}$' -or $reviewedHarnessTree -notmatch '^[0-9a-f]{40}$' -or $env:HARNESS_SHA -cne $reviewedHarnessSHA -or (git rev-parse HEAD) -cne $reviewedHarnessSHA -or (git rev-parse 'HEAD^{tree}') -cne $reviewedHarnessTree){throw 'Harness is not the independently reviewed fixed source'}
@@ -54,15 +60,18 @@ if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($taskRoot))).AvailableFreeSpace -
 $output=Join-Path $taskRoot 'output';[void][IO.Directory]::CreateDirectory($output)
 $headers=@{Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28';Authorization=('Bearer '+$env:HOSTED_READ_TOKEN)}
 function Api([string]$suffix){Invoke-RestMethod -Uri ('https://api.github.com/repos/lizhengyi3003/FeiChuan-Toolbox/'+$suffix) -Headers $headers -TimeoutSec 45 -MaximumRetryCount 0}
-function Download-Official([string]$uri,[string]$destination,[long]$bytes,[string]$hash){
+function Get-DownloadAcceptHeader([ValidateSet('artifact','release')][string]$kind){if($kind -ceq 'artifact'){'application/vnd.github+json'}else{'application/octet-stream'}}
+function Download-Official([ValidateSet('artifact','release')][string]$kind,[string]$uri,[string]$destination,[long]$bytes,[string]$hash){
  # Follow the API redirect explicitly. Never forward Authorization to its signed blob URL.
+ if($kind -ceq 'artifact'){Set-AcquisitionStage 'candidate-artifact-download'}else{Set-AcquisitionStage 'release-asset-download'}
  $handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false
  $client=[Net.Http.HttpClient]::new($handler);$client.Timeout=[TimeSpan]::FromMinutes(4)
  $response=$null;$download=$null;$request=$null
  try{
   $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,$uri)
   $request.Headers.Add('Authorization','Bearer '+$env:HOSTED_READ_TOKEN)
-  $request.Headers.Add('Accept','application/octet-stream')
+  $accept=Get-DownloadAcceptHeader $kind
+  $request.Headers.Add('Accept',$accept)
   $request.Headers.Add('X-GitHub-Api-Version','2022-11-28');$request.Headers.Add('User-Agent','FeiChuan-Installer-Validation')
   $response=$client.SendAsync($request,[Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
   if([int]$response.StatusCode -ne 302){throw 'Official download redirect absent'}
@@ -151,16 +160,23 @@ function Fixed-ReleaseAsset($release,[long]$id,[string]$name,[long]$bytes,[strin
  return $asset
 }
 try{
+ Set-AcquisitionStage 'candidate-run-api'
  $run=Api 'actions/runs/49817531982'
- if($run.head_sha -cne $candidate -or $run.run_attempt -ne 1 -or $run.conclusion -cne 'success' -or $run.status -cne 'completed' -or $run.path -cne '.github/workflows/candidate.yml' -or $run.head_commit.tree_id -cne $tree){throw 'Original candidate run differs'}
+ Set-AcquisitionStage 'candidate-run-identity'
+ if($run.run_attempt -isnot [long] -or $run.head_sha -cne $candidate -or $run.run_attempt -ne 1 -or $run.conclusion -cne 'success' -or $run.status -cne 'completed' -or $run.path -cne '.github/workflows/candidate.yml' -or $run.head_commit.tree_id -cne $tree){throw 'Original candidate run differs'}
+ Set-AcquisitionStage 'candidate-artifact-api'
  $asset=Api 'actions/artifacts/17009443170'
  $archiveHash='9008ba854abf2d740e260cf699dc96056be033c497d5c482410776a2bf8e26fe'
- if($asset.expired -or $asset.id -ne 17009443170 -or $asset.size_in_bytes -ne 744082323 -or $asset.digest -cne ('sha256:'+$archiveHash) -or $asset.workflow_run.id -ne 49817531982 -or $asset.workflow_run.head_sha -cne $candidate){throw 'Original official artifact unavailable or changed'}
+ Set-AcquisitionStage 'candidate-artifact-metadata'
+ $archiveName='nonofficial-candidate-47a28661b4c3308160a25b7e0058ab6732abf6fc-49817531982-1'
+ if($asset.id -isnot [long] -or $asset.size_in_bytes -isnot [long] -or $asset.expired -isnot [bool] -or $asset.expired -or $asset.id -ne 17009443170 -or $asset.size_in_bytes -ne 744082323 -or $asset.name -isnot [string] -or $asset.name -cne $archiveName -or $asset.digest -isnot [string] -or $asset.digest -cne ('sha256:'+$archiveHash) -or $asset.workflow_run.id -isnot [long] -or $asset.workflow_run.id -ne 49817531982 -or $asset.workflow_run.head_sha -isnot [string] -or $asset.workflow_run.head_sha -cne $candidate){throw 'Original official artifact unavailable or changed'}
  $archive=Join-Path $taskRoot 'candidate.zip'
- Download-Official 'https://api.github.com/repos/lizhengyi3003/FeiChuan-Toolbox/actions/artifacts/17009443170/zip' $archive 744082323 $archiveHash
+ Download-Official 'artifact' 'https://api.github.com/repos/lizhengyi3003/FeiChuan-Toolbox/actions/artifacts/17009443170/zip' $archive 744082323 $archiveHash
  $unpacked=Join-Path $taskRoot 'candidate'
+ Set-AcquisitionStage 'candidate-zip-layout'
  Expand-VerifiedZip $archive $unpacked $true
  $candidatePortableRoot=Resolve-CanonicalPortableAppRoot $unpacked 'app'
+ Set-AcquisitionStage 'candidate-provenance'
  $provenance=Read-Meta (Join-Path $unpacked 'candidate-provenance.json')
  if($provenance.official -ne $false -or $provenance.sourceCommit -cne $candidate -or $provenance.sourceTree -cne $tree -or $provenance.runId -ne '49817531982' -or $provenance.runAttempt -ne '1' -or @($provenance.files).Count -ne 741){throw 'Candidate provenance contract differs'}
  $listed=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -169,6 +185,7 @@ try{
   $path=Under $unpacked $item.path
   if((Get-Item -LiteralPath $path).Length -ne $item.bytes -or (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() -cne $item.sha256){throw 'Candidate file differs'}
  }
+ Set-AcquisitionStage 'candidate-inventory'
  $all=@(Get-ChildItem -LiteralPath $unpacked -File -Recurse)
  if($all.Count -ne 742){throw 'Unexpected unlisted candidate files'}
  $app=$candidatePortableRoot.Root;$meta=Read-Meta (Join-Path $app 'release.json')
@@ -185,21 +202,26 @@ try{
  $installer=Join-Path $unpacked 'packages/FeiChuan-Workbench-1.6.8-Setup-x64.exe'
  if((Get-Item -LiteralPath $installer).Length -ne 157687215 -or (Get-FileHash -LiteralPath $installer).Hash.ToLowerInvariant() -cne '54e9370fe4e2ba819f609ddce0028a897bb241465ad46351ba473da4192b4183'){throw 'Candidate installer differs'}
  $media=Join-Path $taskRoot 'media';[void][IO.Directory]::CreateDirectory($media)
+ Set-AcquisitionStage 'release-api'
  $release167=Api 'releases/471869720'
  $previousSource='429abb37463c13ea8292d45be0bcc3d89cc2f674'
+ Set-AcquisitionStage 'release-identity'
  Assert-ImmutableRelease $release167
  if($release167.id -ne 471869720 -or $release167.tag_name -cne 'v1.6.7' -or $release167.target_commitish -cne $previousSource -or $release167.draft -or $release167.prerelease -or $release167.immutable -isnot [bool] -or -not $release167.immutable){throw 'Fixed official release changed or is not immutable'}
+ Set-AcquisitionStage 'release-asset-identity'
  $previous=Fixed-ReleaseAsset $release167 844119433 'FeiChuan-Workbench-1.6.7-Setup-x64.exe' 157707280 '88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81'
  $portableHash='5f7ad8d5d653c1074eed5c124d826a25eb34b30e9d026738aee9019647be3c91'
  $portable=Fixed-ReleaseAsset $release167 844119432 'FeiChuan-Workbench-1.6.7-win11-x64.zip' 198623429 $portableHash
- Download-Official $previous.url (Join-Path $media 'previous-setup.exe') 157707280 '88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81'
+  Download-Official 'release' $previous.url (Join-Path $media 'previous-setup.exe') 157707280 '88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81'
  $oldArchive=Join-Path $media 'previous-portable.zip'
- Download-Official $portable.url $oldArchive 198623429 $portableHash
+ Download-Official 'release' $portable.url $oldArchive 198623429 $portableHash
  $oldExtract=Join-Path $media 'previous-portable'
+  Set-AcquisitionStage 'previous-zip-layout'
  Expand-VerifiedZip $oldArchive $oldExtract $false
  $oldPortableRoot=Resolve-CanonicalPortableAppRoot $oldExtract 'archive-root'
  $oldApp=$oldPortableRoot.Root
- $oldMeta=Read-Meta (Join-Path $oldApp 'release.json')
+  Set-AcquisitionStage 'previous-metadata'
+  $oldMeta=Read-Meta (Join-Path $oldApp 'release.json')
  if($oldMeta.version -cne '1.6.7' -or $oldMeta.sourceCommit -cne $previousSource -or $oldMeta.sourceDirty -ne $false -or $oldMeta.runtimeIdentifier -cne 'win-x64'){throw 'Official portable source differs'}
  # These functions only define pure inventory checks; no runtime/installer action is invoked.
  . (Join-Path $PSScriptRoot 'FixedInstaller.Common.ps1')
@@ -215,14 +237,17 @@ try{
   $portableRoot=if($definition.Layout -eq 'app'){$candidatePortableRoot}else{$oldPortableRoot}
   $inventories+=@{Version=$definition.Version;Source=$definition.Source;Root=$definition.Root;Layout=$definition.Layout;AppRootEntry=$portableRoot.AppRootEntry;Origin=$definition.Origin;ArchiveSHA256=$definition.Archive;ManifestBytes=$trusted.ManifestBytes;ManifestSHA256=$trusted.ManifestSHA256;ManifestRelativePath='files.sha256';ManifestEntry=$portableRoot.ManifestEntry;ReleaseEntry=$portableRoot.ReleaseEntry;ExecutableEntry=$portableRoot.ExecutableEntry;Count=$trusted.Count}
  }
- $coordinator=Join-Path $env:HARNESS_ROOT 'installer/scripts/Upgrade-Coordinator.ps1'
+  Set-AcquisitionStage 'coordinator-identity'
+  $coordinator=Join-Path $env:HARNESS_ROOT 'installer/scripts/Upgrade-Coordinator.ps1'
  $originalBlob=git rev-parse ($candidate+':installer/scripts/Upgrade-Coordinator.ps1')
  if((git hash-object --path=installer/scripts/Upgrade-Coordinator.ps1 $coordinator) -cne $originalBlob -or (Get-FileHash -LiteralPath $coordinator).Hash.ToLowerInvariant() -cne '192abc071ac6ec22d06b43ae80d8fe889ee3f73b8a2de0e0ec1d9bfd0967b6a0'){throw 'Coordinator changed in harness checkout or checkout line endings differ'}
- [ordered]@{sourceCommit=$candidate;sourceTree=$tree;sourceDirty=$false;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;artifactId=17009443170;archiveDigest=$archiveHash;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;candidateInstaller=$installer;candidateInstallerBytes=157687215;candidateInstallerSHA256='54e9370fe4e2ba819f609ddce0028a897bb241465ad46351ba473da4192b4183';previousInstaller=(Join-Path $media 'previous-setup.exe');previousInstallerBytes=157707280;previousInstallerSHA256='88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81';coordinator=$coordinator;coordinatorSHA256='192abc071ac6ec22d06b43ae80d8fe889ee3f73b8a2de0e0ec1d9bfd0967b6a0';originalPublishedSource=$previousSource;officialReleaseImmutable=$true;candidatePortableLayout='app';candidatePortableManifestEntry='app/files.sha256';candidatePortableReleaseEntry='app/release.json';candidatePortableExecutableEntry='app/TunHotspot.exe';previousPortableLayout='archive-root';previousPortableManifestEntry='files.sha256';previousPortableReleaseEntry='release.json';previousPortableExecutableEntry='TunHotspot.exe';runId=($env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT);officialCandidate=$false;acquisitionComplete=$true} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $taskRoot 'inputs.json') -Encoding utf8
- [ordered]@{candidateSource=$candidate;sourceTree=$tree;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;candidateAttempt=1;artifactId=17009443170;archiveSHA256=$archiveHash;apiDigest=$asset.digest;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;previousRelease=471869720;previousAsset=844119433;previousPortableAsset=844119432;previousPortableSHA256=$portableHash;officialReleaseImmutable=$true;candidatePortableLayout='app';candidatePortableManifestEntry='app/files.sha256';candidatePortableReleaseEntry='app/release.json';candidatePortableExecutableEntry='app/TunHotspot.exe';previousPortableLayout='archive-root';previousPortableManifestEntry='files.sha256';previousPortableReleaseEntry='release.json';previousPortableExecutableEntry='TunHotspot.exe';downloads='official GitHub Actions/Release only; no local product upload or build';networkDisabled=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $output 'acquisition.json') -Encoding utf8
+  Set-AcquisitionStage 'inputs-write'
+  [ordered]@{sourceCommit=$candidate;sourceTree=$tree;sourceDirty=$false;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;artifactId=17009443170;artifactName=$archiveName;archiveDigest=$archiveHash;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;candidateInstaller=$installer;candidateInstallerBytes=157687215;candidateInstallerSHA256='54e9370fe4e2ba819f609ddce0028a897bb241465ad46351ba473da4192b4183';previousInstaller=(Join-Path $media 'previous-setup.exe');previousInstallerBytes=157707280;previousInstallerSHA256='88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81';coordinator=$coordinator;coordinatorSHA256='192abc071ac6ec22d06b43ae80d8fe889ee3f73b8a2de0e0ec1d9bfd0967b6a0';originalPublishedSource=$previousSource;officialReleaseImmutable=$true;candidatePortableLayout='app';candidatePortableManifestEntry='app/files.sha256';candidatePortableReleaseEntry='app/release.json';candidatePortableExecutableEntry='app/TunHotspot.exe';previousPortableLayout='archive-root';previousPortableManifestEntry='files.sha256';previousPortableReleaseEntry='release.json';previousPortableExecutableEntry='TunHotspot.exe';runId=($env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT);officialCandidate=$false;acquisitionComplete=$true} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $taskRoot 'inputs.json') -Encoding utf8
+  [ordered]@{candidateSource=$candidate;sourceTree=$tree;harnessSHA=$env:HARNESS_SHA;harnessTree=$reviewedHarnessTree;triggerSHA=$env:HARNESS_TRIGGER_SHA;triggerTree=$harnessSourceBinding.triggerTree;triggerWorkflowBlob=$harnessSourceBinding.triggerWorkflowBlob;harnessSourceFiles=@($boundHarnessFiles | Sort-Object path);candidateRun=49817531982;candidateAttempt=1;artifactId=17009443170;artifactName=$archiveName;archiveSHA256=$archiveHash;apiDigest=$asset.digest;inventoryFiles=741;appFiles=730;trustedInventories=$inventories;previousRelease=471869720;previousAsset=844119433;previousPortableAsset=844119432;previousPortableSHA256=$portableHash;officialReleaseImmutable=$true;candidatePortableLayout='app';candidatePortableManifestEntry='app/files.sha256';candidatePortableReleaseEntry='app/release.json';candidatePortableExecutableEntry='app/TunHotspot.exe';previousPortableLayout='archive-root';previousPortableManifestEntry='files.sha256';previousPortableReleaseEntry='release.json';previousPortableExecutableEntry='TunHotspot.exe';downloads='official GitHub Actions/Release only; no local product upload or build';networkDisabled=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $output 'acquisition.json') -Encoding utf8
 }catch{
  # Do not serialize headers, request objects, bearer values or signed download URLs.
- [ordered]@{success=$false;stage='acquisition';exceptionType=$_.Exception.GetType().FullName;message='Fixed input acquisition/validation failed; no installer run';hresult=$_.Exception.HResult} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'acquisition-failure.json') -Encoding utf8
+  $scriptLine=0;if($null -ne $_.InvocationInfo){$scriptLine=[int]$_.InvocationInfo.ScriptLineNumber}
+  [ordered]@{success=$false;stage=$script:AcquisitionStage;reasonCode=$script:AcquisitionReasonCode;exceptionType=$_.Exception.GetType().FullName;scriptLine=$scriptLine;message='Fixed input acquisition/validation failed; no installer run';hresult=$_.Exception.HResult} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'acquisition-failure.json') -Encoding utf8
  throw 'Fixed official input acquisition failed; see redacted evidence.'
 }finally{
  $headers.Clear();Remove-Item Env:HOSTED_READ_TOKEN -ErrorAction SilentlyContinue
