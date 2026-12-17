@@ -367,6 +367,7 @@ begin
   Result := False;
   TargetPath := '';
   if not FileExists(ShortcutPath) then Exit;
+  if not IsAbsoluteWindowsPath(ShortcutPath) then Exit;
   FullShortcutPath := ExpandFileName(ShortcutPath);
   if not IsAbsoluteWindowsPath(FullShortcutPath) then Exit;
   FolderPath := ExtractFilePath(FullShortcutPath);
@@ -381,7 +382,7 @@ begin
     if VarIsEmpty(Item.IsLink) or VarIsNull(Item.IsLink) or (not Boolean(Item.IsLink)) then Exit;
     ItemPath := String(Item.Path);
     if (ItemPath = '') or (not IsAbsoluteWindowsPath(ItemPath)) then Exit;
-    if CompareText(ExpandFileName(ItemPath), FullShortcutPath) <> 0 then Exit;
+    if CompareText(ItemPath, FullShortcutPath) <> 0 then Exit;
     Value := Item.ExtendedProperty('System.Link.TargetParsingPath');
     if VarIsEmpty(Value) or VarIsNull(Value) then Exit;
     RawTargetPath := String(Value);
