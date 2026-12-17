@@ -36,14 +36,14 @@ jobs:
       - name: Checkout independently reviewed fixed harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # existing repository pin, v7.0.1
         with:
-          ref: 025c5440170d55357afba2e79571ccf2e7cdee15
+          ref: 7916160838ee7535b01e046225af6ce777275764
           path: harness
           fetch-depth: 0
           persist-credentials: false
       - name: Bind trigger source and reviewed harness
         env:
-          REVIEWED_HARNESS_SHA: 025c5440170d55357afba2e79571ccf2e7cdee15
-          REVIEWED_HARNESS_TREE: a5c499db2cadf5891cabc3ce3c69c9a0839b311c
+          REVIEWED_HARNESS_SHA: 7916160838ee7535b01e046225af6ce777275764
+          REVIEWED_HARNESS_TREE: 2283c528d65e9b6069b38caf1334a587422bb807
           HARNESS_TRIGGER_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
