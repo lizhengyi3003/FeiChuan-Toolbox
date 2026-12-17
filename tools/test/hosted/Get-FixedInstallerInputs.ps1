@@ -212,7 +212,8 @@ try{
   $distributionFiles=@(Get-ChildItem -LiteralPath $definition.Root -File -Recurse)
   if($distributionFiles.Count -ne 731 -or -not(@($trusted.Entries.Path) -ccontains 'TunHotspot.exe') -or -not(@($trusted.Entries.Path) -ccontains 'release.json')){throw 'Distribution has unlisted files or lacks required inventory entries'}
   if($definition.Version -eq '1.6.7' -and @(Get-ChildItem -LiteralPath $oldApp -File -Recurse).Count -ne 731){throw 'Official ZIP application root inventory differs'}
-  $inventories+=@{Version=$definition.Version;Source=$definition.Source;Root=$definition.Root;Layout=$definition.Layout;AppRootEntry=(if($definition.Layout -eq 'app'){ 'app' }else{ '.' });Origin=$definition.Origin;ArchiveSHA256=$definition.Archive;ManifestBytes=$trusted.ManifestBytes;ManifestSHA256=$trusted.ManifestSHA256;ManifestRelativePath='files.sha256';ManifestEntry=(if($definition.Layout -eq 'app'){ 'app/files.sha256' }else{ 'files.sha256' });ReleaseEntry=(if($definition.Layout -eq 'app'){ 'app/release.json' }else{ 'release.json' });ExecutableEntry=(if($definition.Layout -eq 'app'){ 'app/TunHotspot.exe' }else{ 'TunHotspot.exe' });Count=$trusted.Count}
+  $portableRoot=if($definition.Layout -eq 'app'){$candidatePortableRoot}else{$oldPortableRoot}
+  $inventories+=@{Version=$definition.Version;Source=$definition.Source;Root=$definition.Root;Layout=$definition.Layout;AppRootEntry=$portableRoot.AppRootEntry;Origin=$definition.Origin;ArchiveSHA256=$definition.Archive;ManifestBytes=$trusted.ManifestBytes;ManifestSHA256=$trusted.ManifestSHA256;ManifestRelativePath='files.sha256';ManifestEntry=$portableRoot.ManifestEntry;ReleaseEntry=$portableRoot.ReleaseEntry;ExecutableEntry=$portableRoot.ExecutableEntry;Count=$trusted.Count}
  }
  $coordinator=Join-Path $env:HARNESS_ROOT 'installer/scripts/Upgrade-Coordinator.ps1'
  $originalBlob=git rev-parse ($candidate+':installer/scripts/Upgrade-Coordinator.ps1')
