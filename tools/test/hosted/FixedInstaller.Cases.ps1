@@ -1,4 +1,33 @@
 ﻿# Disposable GitHub-hosted VM only. No UI capture or host installation; executed after WMI preflight.
+function Get-ShortcutTarget([string]$path){
+ $full=[IO.Path]::GetFullPath($path);Assert-Fixture ([IO.File]::Exists($full)) 'Shortcut target read path is missing'
+ $application=$null;$namespace=$null;$item=$null
+ try{
+  $application=New-Object -ComObject Shell.Application
+  $namespace=$application.Namespace([IO.Path]::GetDirectoryName($full));Assert-Fixture ($null -ne $namespace) 'Unicode shortcut namespace unavailable'
+  $item=$namespace.ParseName([IO.Path]::GetFileName($full));Assert-Fixture ($null -ne $item) 'Unicode shortcut item unavailable'
+  $target=[string]$item.ExtendedProperty('System.Link.TargetParsingPath');Assert-Fixture (-not [string]::IsNullOrWhiteSpace($target)) 'Unicode shortcut target is empty'
+  return $target
+ }finally{
+  if($item -and [Runtime.InteropServices.Marshal]::IsComObject($item)){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($item)}
+  if($namespace -and [Runtime.InteropServices.Marshal]::IsComObject($namespace)){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($namespace)}
+  if($application -and [Runtime.InteropServices.Marshal]::IsComObject($application)){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($application)}
+ }
+}
+function New-ShortcutFixture([object]$shell,[string]$finalPath,[string]$targetPath,[string]$label){
+ $final=[IO.Path]::GetFullPath($finalPath);$parent=[IO.Path]::GetDirectoryName($final);$temporary=Join-Path $parent ('__TunHotspotCase02-'+$label+'-'+[Guid]::NewGuid().ToString('N')+'.lnk');$shortcut=$null
+ Assert-Fixture (-not [IO.File]::Exists($final)) 'Shortcut fixture name already occupied'
+ Assert-Fixture (-not [IO.File]::Exists($temporary)) 'Shortcut temporary path already occupied'
+ try{
+  $shortcut=$shell.CreateShortcut($temporary);$shortcut.TargetPath=[IO.Path]::GetFullPath($targetPath);$shortcut.Save()
+  [IO.File]::Move($temporary,$final)
+  Assert-Fixture ([IO.File]::Exists($final)) 'Shortcut fixture move did not create the final path'
+  Assert-Fixture ((Get-ShortcutTarget $final).Equals([IO.Path]::GetFullPath($targetPath),[StringComparison]::OrdinalIgnoreCase)) 'Shortcut fixture target differs after Unicode move'
+ }finally{
+  if($shortcut -and [Runtime.InteropServices.Marshal]::IsComObject($shortcut)){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut)}
+  if([IO.File]::Exists($temporary)){Remove-Item -LiteralPath $temporary -Force}
+ }
+}
 Invoke-Case '01-current-user-clean' {
  $script:userScenario=New-Scenario 'current-user'
  $r=Run-Setup candidate $script:userScenario CURRENTUSER '01-user-clean'
@@ -10,6 +39,7 @@ Invoke-Case '01-current-user-clean' {
 }
 Invoke-Case '02-same-version-shortcut-ownership' {
  $desktop=[Environment]::GetFolderPath('DesktopDirectory')
+ $desktopInfo=Get-Item -LiteralPath $desktop -Force;Assert-Fixture ($desktopInfo.PSIsContainer -and (($desktopInfo.Attributes-band [IO.FileAttributes]::ReparsePoint) -eq 0)) 'Desktop fixture directory is invalid'
  $same=Join-Path $desktop 'TUN 热点与启动工具箱.lnk'
  $other=Join-Path $desktop 'TUN 热点助手.lnk'
  Assert-Fixture (-not(Test-Path -LiteralPath $same) -and -not(Test-Path -LiteralPath $other)) 'Shortcut fixture name already occupied'
@@ -17,8 +47,8 @@ Invoke-Case '02-same-version-shortcut-ownership' {
  $unrelated=Join-Path $env:SystemRoot 'System32\cmd.exe'
  Assert-Fixture (Test-Path -LiteralPath $unrelated -PathType Leaf) 'Runner cmd data fixture is absent'
  try{
-  $a=$shell.CreateShortcut($same);$a.TargetPath=Join-Path $script:userScenario.App 'TunHotspot.exe';$a.Save()
-  $b=$shell.CreateShortcut($other);$b.TargetPath=$unrelated;$b.Save()
+  New-ShortcutFixture $shell $same (Join-Path $script:userScenario.App 'TunHotspot.exe') 'owned'
+  New-ShortcutFixture $shell $other $unrelated 'other'
   $otherHash=(Get-FileHash -LiteralPath $other).Hash
   $r=Run-Setup candidate $script:userScenario CURRENTUSER '02-user-overlay'
   Assert-Fixture ($r.ExitCode -eq 0) 'Same-version overlay failed'
@@ -27,7 +57,7 @@ Invoke-Case '02-same-version-shortcut-ownership' {
   Assert-Fixture ((Get-FileHash -LiteralPath $other).Hash -eq $otherHash) 'Different-target shortcut was modified'
   Assert-Fixture (Same-Tree $script:userData (Get-Tree $script:userScenario.Data)) 'Same-version installation changed synthetic data'
   # Remove only this test's exact, verified cmd shortcut before the next guest scenario.
-  Assert-Fixture ($shell.CreateShortcut($other).TargetPath -eq $unrelated) 'Fixture shortcut ownership changed'
+  Assert-Fixture ((Get-ShortcutTarget $other).Equals([IO.Path]::GetFullPath($unrelated),[StringComparison]::OrdinalIgnoreCase)) 'Fixture shortcut ownership changed'
   Remove-Item -LiteralPath $other
   return @{Installation=$installed;DataPreserved=$true;SameTargetRemoved=$true;DifferentTargetRetained=$true;DifferentTargetHash=$otherHash}
  }finally{[void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)}
