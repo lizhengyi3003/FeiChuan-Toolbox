@@ -41,7 +41,7 @@ function Invoke-Case([string]$name,[scriptblock]$action){
  Guard
  Assert-Fixture ($script:ExpectedCases -ccontains $name) 'Unexpected case name'
  Assert-Fixture (@($script:Cases|Where-Object {$_.Name -ceq $name}).Count -eq 0) 'Case already recorded; no retry'
- $record=[ordered]@{Name=$name;Status='Failed';Executed=$true;Success=$false;Started=[DateTimeOffset]::UtcNow.ToString('o');Layer='packaged-installer';UserHostTouched=$false;ExecutionEnvironment='github-hosted-windows';Offline=$false}
+ $record=[ordered]@{Name=$name;Status='Failed';Executed=$true;Success=$false;Started=[DateTimeOffset]::UtcNow.ToString('o');Layer='packaged-installer';UserHostTouched=$false;ExecutionEnvironment='github-hosted-windows';Offline=$false;TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree}
  try{$record.Detail=& $action;$record.Success=$true;$record.Status='Passed'}
  catch{$record.Error=$_.Exception.ToString();$record.FullyQualifiedErrorId=$_.FullyQualifiedErrorId;throw}
  finally{
@@ -53,7 +53,7 @@ function Invoke-Case([string]$name,[scriptblock]$action){
 function Set-UnsupportedCase([string]$name,[string]$reason){
  Assert-Fixture ($script:ExpectedCases -ccontains $name) 'Unexpected unsupported case name'
  Assert-Fixture (@($script:Cases|Where-Object {$_.Name -ceq $name}).Count -eq 0) 'Case already recorded; no retry'
- $record=[pscustomobject]@{Name=$name;Status='Unsupported';Executed=$false;Success=$false;Reason=$reason;Finished=[DateTimeOffset]::UtcNow.ToString('o');Layer='packaged-installer';Offline=$false}
+ $record=[pscustomobject]@{Name=$name;Status='Unsupported';Executed=$false;Success=$false;Reason=$reason;Finished=[DateTimeOffset]::UtcNow.ToString('o');Layer='packaged-installer';Offline=$false;TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree}
  $script:Cases.Add($record)
  Save-Result ($name+'.json') $record
  Save-Result 'suite-progress.json' (Get-Coverage $false)
@@ -69,7 +69,7 @@ function Get-Coverage([bool]$terminal){
  $unsupported=@($records|Where-Object Status -eq 'Unsupported').Count
  $notStarted=@($records|Where-Object Status -eq 'NotStarted').Count
  $complete=($records.Count -eq 12 -and $passed -eq 12)
- return @{RunId=$script:Expected.runId;Terminal=$terminal;Success=($terminal -and $complete);Acceptance=($terminal -and $complete);RequiredCoverageComplete=$complete;Expected12=12;ExecutedCases=($passed+$failed);Passed=$passed;Failed=$failed;Unsupported=$unsupported;NotStarted=$notStarted;Cases=$records;Offline=$false;UIVisualValidation=$false;ReleaseGateSatisfied=$false}
+ return @{RunId=$script:Expected.runId;CandidateSource=$script:Expected.sourceCommit;CandidateTree=$script:Expected.sourceTree;TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;TriggerWorkflowBlob=$script:Expected.triggerWorkflowBlob;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree;HarnessSourceFiles=$script:Expected.harnessSourceFiles;Terminal=$terminal;Success=($terminal -and $complete);Acceptance=($terminal -and $complete);RequiredCoverageComplete=$complete;Expected12=12;ExecutedCases=($passed+$failed);Passed=$passed;Failed=$failed;Unsupported=$unsupported;NotStarted=$notStarted;Cases=$records;Offline=$false;UIVisualValidation=$false;ReleaseGateSatisfied=$false}
 }
 function Quote-Arg([string]$value){
  Assert-Fixture ($value -notmatch '["\r\n]') 'Unexpected quote or newline in fixed argument'
@@ -107,7 +107,7 @@ function Run-Owned([string]$file,[string[]]$arguments,[string]$name,[int]$timeou
  }
 
  $process=[Diagnostics.Process]::Start($start)
- $entry=[ordered]@{PID=$process.Id;Started=$process.StartTime.ToUniversalTime().ToString('o');File=$file;Argv=$arguments;TimeoutMs=$timeout;ExitCode=$null}
+ $entry=[ordered]@{PID=$process.Id;Started=$process.StartTime.ToUniversalTime().ToString('o');File=$file;Argv=$arguments;TimeoutMs=$timeout;ExitCode=$null;TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree}
  Save-Result ($name+'.process.json') $entry
  $outRead=$null;$errRead=$null
  if($Capture){$outRead=$process.StandardOutput.ReadToEndAsync();$errRead=$process.StandardError.ReadToEndAsync()}
