@@ -27,25 +27,76 @@ jobs:
         run: |
           if ($env:HOSTED_ENVIRONMENT -cne 'github-hosted' -or $env:HOSTED_OS -cne 'Windows') { throw 'Hosted Windows only.' }
           if ($env:HOSTED_ATTEMPT -cne '1') { throw 'Reruns require a separately reviewed run; this harness is one-shot.' }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # existing repository pin, v7.0.1
+      - name: Checkout trigger source at the exact event SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # existing repository pin, v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Checkout independently reviewed fixed harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # existing repository pin, v7.0.1
+        with:
+          ref: 85ba884ad3f8c0a092c0ef3815f955a438094c3d
+          path: harness
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind trigger source and reviewed harness
+        env:
+          REVIEWED_HARNESS_SHA: 85ba884ad3f8c0a092c0ef3815f955a438094c3d
+          REVIEWED_HARNESS_TREE: 222d37a8cd7328c9ef0812084e3bcaa9cade3c63
+          HARNESS_TRIGGER_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Git-Text([string]$repository, [string[]]$arguments) {
+            $result = & git -C $repository @arguments
+            if ($LASTEXITCODE -ne 0) { throw 'Git source identity command failed.' }
+            return ([string]$result).Trim()
+          }
+          $triggerRoot = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
+          $harnessRoot = [IO.Path]::GetFullPath((Join-Path $triggerRoot 'harness'))
+          if ((Git-Text $triggerRoot @('rev-parse', 'HEAD')) -cne $env:HARNESS_TRIGGER_SHA) { throw 'Trigger checkout is not the event SHA.' }
+          $triggerTree = Git-Text $triggerRoot @('rev-parse', 'HEAD^{tree}')
+          $triggerWorkflow = '.github/workflows/candidate-installer-runtime.yml'
+          $triggerWorkflowBlob = Git-Text $triggerRoot @('rev-parse', ($env:HARNESS_TRIGGER_SHA + ':' + $triggerWorkflow))
+          $triggerWorkflowActual = Git-Text $triggerRoot @('hash-object', ('--path=' + $triggerWorkflow), (Join-Path $triggerRoot $triggerWorkflow))
+          if ($triggerTree -notmatch '^[0-9a-f]{40}$' -or $triggerWorkflowBlob -notmatch '^[0-9a-f]{40}$' -or $triggerWorkflowActual -cne $triggerWorkflowBlob) { throw 'Trigger workflow identity differs.' }
+          if ((Git-Text $harnessRoot @('rev-parse', 'HEAD')) -cne $env:REVIEWED_HARNESS_SHA -or (Git-Text $harnessRoot @('rev-parse', 'HEAD^{tree}')) -cne $env:REVIEWED_HARNESS_TREE) { throw 'Reviewed harness checkout identity differs.' }
+          $sourceFiles = @('.github/workflows/candidate-installer-runtime.yml', 'tools/test/hosted/Get-FixedInstallerInputs.ps1', 'tools/test/hosted/Test-FixedInstallerRuntime.ps1', 'tools/test/hosted/FixedInstaller.Common.ps1', 'tools/test/hosted/FixedInstaller.Cases.ps1', 'tools/test/hosted/FixedInstaller.Recovery.ps1')
+          $fileRecords = @(
+            foreach ($path in $sourceFiles) {
+              $blob = Git-Text $harnessRoot @('rev-parse', ($env:REVIEWED_HARNESS_SHA + ':' + $path))
+              $actual = Git-Text $harnessRoot @('hash-object', ('--path=' + $path), (Join-Path $harnessRoot $path))
+              if ($blob -notmatch '^[0-9a-f]{40}$' -or $actual -cne $blob) { throw ('Reviewed harness blob differs: ' + $path) }
+              [ordered]@{ path = $path; blob = $blob }
+            }
+          )
+          $bindingPath = Join-Path $env:RUNNER_TEMP 'workbench-installer-source-binding.json'
+          if (Test-Path -LiteralPath $bindingPath) { throw 'Source binding path is not fresh.' }
+          $binding = [ordered]@{ triggerSHA = $env:HARNESS_TRIGGER_SHA; triggerTree = $triggerTree; triggerWorkflow = $triggerWorkflow; triggerWorkflowBlob = $triggerWorkflowBlob; harnessSHA = $env:REVIEWED_HARNESS_SHA; harnessTree = $env:REVIEWED_HARNESS_TREE; files = $fileRecords }
+          [IO.File]::WriteAllText($bindingPath, ($binding | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+          @(
+            ('HARNESS_ROOT=' + $harnessRoot)
+            ('HARNESS_SHA=' + $env:REVIEWED_HARNESS_SHA)
+            ('REVIEWED_HARNESS_SHA=' + $env:REVIEWED_HARNESS_SHA)
+            ('REVIEWED_HARNESS_TREE=' + $env:REVIEWED_HARNESS_TREE)
+            ('HARNESS_TRIGGER_SHA=' + $env:HARNESS_TRIGGER_SHA)
+            ('HARNESS_SOURCE_BINDING_PATH=' + $bindingPath)
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
       - name: Acquire and verify original official artifact and previous release
         timeout-minutes: 8
         env:
           HOSTED_READ_TOKEN: ${{ github.token }}
-          HARNESS_SHA: ${{ github.sha }}
           HOSTED_ENVIRONMENT: ${{ runner.environment }}
-        run: ./tools/test/hosted/Get-FixedInstallerInputs.ps1
+        working-directory: ${{ github.workspace }}\harness
+        run: |
+          & "$env:HARNESS_ROOT\tools\test\hosted\Get-FixedInstallerInputs.ps1"
       - name: Verify WMI identity contract, then run synthetic installer cases
         timeout-minutes: 20
         env:
-          HARNESS_SHA: ${{ github.sha }}
           HOSTED_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: ${{ github.workspace }}\harness
         run: |
-          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./tools/test/hosted/Test-FixedInstallerRuntime.ps1
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$env:HARNESS_ROOT\tools\test\hosted\Test-FixedInstallerRuntime.ps1"
           if ($LASTEXITCODE -eq 2) { throw 'Partial verification only: required auto-rollback coverage is unsupported. Not release acceptance.' }
           if ($LASTEXITCODE -ne 0) { throw 'Hosted fixture failed; original evidence retained.' }
       - name: Publish only synthetic runtime reports and exact log inventory
