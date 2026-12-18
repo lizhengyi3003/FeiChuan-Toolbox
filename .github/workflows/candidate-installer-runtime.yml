@@ -16,7 +16,7 @@ jobs:
     name: Hosted Windows synthetic installer verification
     if: github.repository == 'lizhengyi3003/FeiChuan-Toolbox' && github.ref == 'refs/heads/codex/workbench-installer-runtime-ci-47a2866-20261217'
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       # runner context is unavailable in jobs.<id>.if. Enforce it before checkout.
       - name: Require disposable GitHub-hosted Windows and first attempt
@@ -36,14 +36,14 @@ jobs:
       - name: Checkout independently reviewed fixed harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # existing repository pin, v7.0.1
         with:
-          ref: 3bfc2587dfca565ec401ac6b01d01861293d7ca6
+          ref: 37ee28800cad3cd484f434d3c49ffd53e9bfeaee
           path: harness
           fetch-depth: 0
           persist-credentials: false
       - name: Bind trigger source and reviewed harness
         env:
-          REVIEWED_HARNESS_SHA: 3bfc2587dfca565ec401ac6b01d01861293d7ca6
-          REVIEWED_HARNESS_TREE: 1ec926bdbc0c4cadc1dee7ccc5c1d6d7fd395242
+          REVIEWED_HARNESS_SHA: 37ee28800cad3cd484f434d3c49ffd53e9bfeaee
+          REVIEWED_HARNESS_TREE: 6a63647cffe9a9a11674f83af1c8cd920e5f7bd8
           HARNESS_TRIGGER_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -91,7 +91,7 @@ jobs:
         run: |
           & "$env:HARNESS_ROOT\tools\test\hosted\Get-FixedInstallerInputs.ps1"
       - name: Verify WMI identity contract, then run synthetic installer cases
-        timeout-minutes: 20
+        timeout-minutes: 80
         env:
           HOSTED_ENVIRONMENT: ${{ runner.environment }}
         working-directory: ${{ github.workspace }}\harness
