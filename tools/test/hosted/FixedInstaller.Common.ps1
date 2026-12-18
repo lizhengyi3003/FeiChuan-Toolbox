@@ -514,6 +514,62 @@ function Save-DataEvidenceComparison($scenario,[string]$label){
  Save-Result ($label+'.seed-delta.json') (Get-DataEvidenceDelta $script:SeedEvidence[$scenario.Name] $snapshot)
  return $snapshot
 }
+
+function Assert-DataPhaseUnchanged($before,$after,[string]$label,[switch]$FileTimes){
+ Assert-Fixture ($before.Stable -eq $true -and $after.Stable -eq $true) 'Data phase needs two stable snapshots'
+ $delta=Get-DataEvidenceDelta $before $after
+ Save-Result ($label+'.phase-delta.json') $delta
+ Assert-Fixture $delta.Identical 'Unexpected data change between declared phases'
+ if($FileTimes){
+  $left=Get-DataEvidenceMap $before;$right=Get-DataEvidenceMap $after
+  foreach($id in $left.Keys){
+   $old=$left[$id];$new=$right[$id]
+   if($old.Exists -and $old.Type -ceq 'File'){
+    Assert-Fixture ($old.WriteTicks -eq $new.WriteTicks -and $old.CreationTicks -eq $new.CreationTicks) 'Original file metadata changed between phases'
+   }
+  }
+ }
+}
+function Assert-McpStartupDataPhase($before,$after,$owned,[string]$label){
+ Assert-Fixture ($before.Stable -eq $true -and $after.Stable -eq $true) 'MCP phase needs stable snapshots'
+ Assert-Fixture ($owned.IdentityVerified -eq $true -and $owned.EngineHashMatchesTrusted -eq $true -and $owned.DataRootPointerVerified -eq $true -and $owned.Exited -eq $true -and $owned.PID -gt 0 -and $owned.Source -ceq $script:Expected.sourceCommit -and $owned.Arguments -ceq '--mcp') 'MCP phase lacks verified owned process provenance'
+ $started=[DateTimeOffset]::Parse($owned.Started).UtcDateTime.Ticks
+ $finished=[DateTimeOffset]::Parse($owned.Finished).UtcDateTime.Ticks
+ Assert-Fixture ($finished -ge $started -and ($finished-$started) -le [TimeSpan]::FromSeconds(30).Ticks) 'MCP phase process window is invalid'
+ $left=Get-DataEvidenceMap $before;$right=Get-DataEvidenceMap $after
+ $allowed=@{(Get-EvidenceId 'toolbox.db')=@{Name='toolbox.db';Bytes=139264};(Get-EvidenceId 'toolbox-maintenance.lock')=@{Name='toolbox-maintenance.lock';Bytes=0}}
+ foreach($id in $allowed.Keys){Assert-Fixture (-not $left.ContainsKey($id)) 'MCP startup files unexpectedly pre-existed'}
+ $delta=Get-DataEvidenceDelta $before $after
+ Save-Result ($label+'.phase-delta.json') $delta
+ Assert-Fixture ($delta.Added.Count -eq 2 -and $delta.Removed.Count -eq 0 -and $delta.ContentChanged.Count -eq 0 -and $delta.TypeChanged.Count -eq 0 -and $delta.AttributesChanged.Count -eq 0 -and -not $delta.RootExistenceChanged) 'Unexpected MCP data delta'
+ foreach($id in $left.Keys){
+  $old=$left[$id];$new=$right[$id]
+  if($old.Exists -and $old.Type -ceq 'File'){
+   Assert-Fixture ($old.WriteTicks -eq $new.WriteTicks -and $old.CreationTicks -eq $new.CreationTicks) 'MCP changed original file metadata'
+  }
+ }
+ $recognized=@(foreach($row in $delta.Added){
+  Assert-Fixture ($allowed.ContainsKey($row.PathId)) 'MCP created an undeclared path'
+  $item=$row.After;$rule=$allowed[$row.PathId]
+  Assert-Fixture ($item.Type -ceq 'File' -and $item.Exists -eq $true -and $item.Role -ceq 'Unknown' -and $item.Bytes -eq $rule.Bytes -and $item.SHA256 -cmatch '^[0-9a-f]{64}$' -and ([long]$item.Attributes-band [long][IO.FileAttributes]::ReparsePoint) -eq 0) 'MCP startup file type/bytes/hash/attributes differ'
+  Assert-Fixture ($item.CreationTicks -ge $started -and $item.CreationTicks -le $finished -and $item.WriteTicks -ge $item.CreationTicks -and $item.WriteTicks -le $finished) 'MCP startup file is outside owned process time window'
+  if($rule.Bytes -eq 0){Assert-Fixture ($item.SHA256 -ceq 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') 'MCP empty lock hash differs'}
+  @{PathId=$row.PathId;CanonicalRelativePath=$rule.Name;Bytes=$item.Bytes;SHA256=$item.SHA256;CreatedInOwnedWindow=$true}
+ })
+ Save-Result ($label+'.phase-policy.json') @{AllowedAdded=$recognized;OriginalFilesUnchanged=$true;OriginalFileTimesUnchanged=$true;OriginalSeedRetained=$true;ArbitraryRebaselineAllowed=$false;OwnedPID=$owned.PID;Source=$owned.Source}
+}
+function Get-VerifiedPhaseTree($scenario,$snapshot){
+ $tree=@(Get-Tree $scenario.Data)
+ $files=@($snapshot.Entries|Where-Object { $_.Exists -and $_.Type -ceq 'File' })
+ Assert-Fixture ($tree.Count -eq $files.Count) 'Phase tree changed before strict comparison capture'
+ $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+ foreach($item in $tree){
+  $id=Get-EvidenceId $item.Path.Replace('\','/').ToLowerInvariant()
+  $match=@($files|Where-Object PathId -CEQ $id)
+  Assert-Fixture ($seen.Add($id) -and $match.Count -eq 1 -and $item.Bytes -eq $match[0].Bytes -and $item.Hash -ceq $match[0].SHA256) 'Phase tree content differs from validated snapshot'
+ }
+ return $tree
+}
 function Read-ManagedManifest([string]$root,[int]$expectedCount){
  $manifest=Assert-Under $root (Join-Path $root 'files.sha256')
  $rows=@(Get-Content -LiteralPath $manifest -Encoding UTF8)
@@ -600,13 +656,14 @@ function Verify-Installed($scenario,[string]$mode,[string]$version,[string]$sour
  Assert-Fixture ([IO.File]::ReadAllText($pointer) -eq $scenario.Data) 'Chosen synthetic data root not preserved'
  return @{Version=$version;Source=$source;Files=$verified.Files;ManifestSHA256=$verified.ManifestSHA256;InventoryTrust=$verified.Trust;Mode=$mode;Registration=$r}
 }
-function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore){
+function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore,$expectedPhase=$null){
  $r=Registration $mode
  Assert-Fixture ($null -ne $r) 'No owned guest install to uninstall'
  $uninstaller=$r.Uninstall.Trim('"')
  Assert-Fixture ([IO.Path]::GetFullPath($uninstaller).Equals((Join-Path $scenario.App 'unins000.exe'),[StringComparison]::OrdinalIgnoreCase)) 'Uninstall executable not owned by scenario'
  $log=Join-Path $script:Output ($label+'.uninstall.log')
  $beforeEvidence=Save-DataEvidenceComparison $scenario ($label+'-before-uninstall')
+ if($null -ne $expectedPhase){Assert-DataPhaseUnchanged $expectedPhase $beforeEvidence ($label+'-entry') -FileTimes}
  $run=$null;$runFailure=$null;$evidenceFailure=$null
  try{$run=Run-Owned $uninstaller @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG='+$log)) $label}
  catch{$runFailure=$_}
@@ -618,6 +675,7 @@ function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore){
  }
  if($runFailure){throw $runFailure}
  if($evidenceFailure){throw $evidenceFailure}
+ Assert-DataPhaseUnchanged $beforeEvidence $afterEvidence ($label+'-uninstall') -FileTimes
  Assert-Fixture ($run.ExitCode -eq 0) 'Guest uninstall failed'
  Assert-Fixture (-not(Registration $mode) -and -not(Test-Path -LiteralPath (Join-Path $scenario.App 'TunHotspot.exe'))) 'Guest install/registration remains'
  $checked=Assert-ManagedFilesAbsent $scenario.App $script:ScenarioInventory[$scenario.App]

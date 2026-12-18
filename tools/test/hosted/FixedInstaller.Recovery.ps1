@@ -43,7 +43,10 @@ Invoke-Case '10-commit-failure-auto-rollback' {
  $restored=Verify-Installed $scenario CURRENTUSER '1.6.7' $script:Expected.previous.sourceCommit
  Assert-Fixture (Same-Tree $data (Get-Tree $scenario.Data)) 'Automatic rollback changed synthetic data'
  Save-Result '10-automatic-rollback-readback.json' @{App=Get-Tree $scenario.App;Data=Get-Tree $scenario.Data;Registration=@{Current=Get-RegistrationSnapshot CURRENTUSER;Machine=Get-RegistrationSnapshot ALLUSERS};Operation=$operation.Path;GateAbsent=$true;NeverParentAbsent=$true;Steps=$steps}
- $cleanup=Uninstall-Scenario $scenario CURRENTUSER '10c-rollback-uninstall' $data
+ $restoredData=Save-DataEvidenceComparison $scenario '10-restored-before-old-cleanup'
+ Assert-DataPhaseUnchanged $script:SeedEvidence[$scenario.Name] $restoredData '10-recovery-to-seed'
+ Save-Result '10-restoration-assertions.json' @{OriginalFilesRestored=$true;FullRegistrationRestored=$true;OriginalDataRestored=$true;PointerRestored=$true;OfficialVersion='1.6.7';OfficialSource=$script:Expected.previous.sourceCommit;CleanupNotPartOfRecoveryVerdict=$true;OldCleanupStrict=$true;DiagnosticExceptionsAllowed=$false}
+ $cleanup=Uninstall-Scenario $scenario CURRENTUSER '10c-rollback-uninstall' $data $restoredData
  return @{CommitFailureExitCode=$r.ExitCode;Method='missing direct data parent at Commit, after full payload verification';HashFailureInjected=$false;Before=$old;After=$restored;OriginalFilesRestored=$true;FullRegistrationRestored=$true;GateCleared=$true;RequestedParentRemainedAbsent=$true;BackupFilesVerified=$operation.BackupFilesVerified;EmbeddedCoordinatorSHA256=$operation.CoordinatorSHA256;DataPreserved=$true;Cleanup=$cleanup}
 }
 Invoke-Case '11-packaged-recover-positive' {
@@ -52,6 +55,8 @@ Invoke-Case '11-packaged-recover-positive' {
  Assert-Fixture ($seed.ExitCode -eq 0) 'Manual baseline seed failed'
  $null=Verify-Installed $scenario CURRENTUSER '1.6.7' $script:Expected.previous.sourceCommit
  $data=Seed-Data $scenario;$before=Get-Tree $scenario.App
+ $originalRegistration=@{Current=Get-RegistrationSnapshot CURRENTUSER;Machine=Get-RegistrationSnapshot ALLUSERS}
+ $originalPointer=Join-Path $scenario.App ('user-data-'+$script:GuestSid+'.path');$originalPointerHash=(Get-FileHash -LiteralPath $originalPointer).Hash
  $r=Run-Setup candidate $scenario CURRENTUSER '11b-manual-upgrade'
  Assert-Fixture ($r.ExitCode -eq 0) 'Manual restore setup upgrade failed'
  $null=Verify-Installed $scenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
@@ -69,7 +74,12 @@ Invoke-Case '11-packaged-recover-positive' {
  Assert-Fixture (Same-Tree $data (Get-Tree $scenario.Data)) 'Manual recovery changed synthetic data'
  $readback=Get-Content -LiteralPath (Join-Path $operation.Path 'state.json') -Raw -Encoding UTF8|ConvertFrom-Json
  Assert-Fixture ($readback.Phase -eq 'RolledBack') 'Recovery state did not reach RolledBack'
- $cleanup=Uninstall-Scenario $scenario CURRENTUSER '11d-manual-uninstall' $data
+ Assert-Fixture ((Same-Registration $originalRegistration.Current (Get-RegistrationSnapshot CURRENTUSER)) -and (Same-Registration $originalRegistration.Machine (Get-RegistrationSnapshot ALLUSERS))) 'Manual recovery did not restore full registration value names/types/data'
+ Assert-Fixture ((Get-FileHash -LiteralPath $originalPointer).Hash -ceq $originalPointerHash -and [IO.File]::ReadAllText($originalPointer) -ceq $scenario.Data) 'Manual recovery did not restore original pointer'
+ $restoredData=Save-DataEvidenceComparison $scenario '11-restored-before-old-cleanup'
+ Assert-DataPhaseUnchanged $script:SeedEvidence[$scenario.Name] $restoredData '11-recovery-to-seed'
+ Save-Result '11-restoration-assertions.json' @{OriginalFilesRestored=$true;FullRegistrationRestored=$true;OriginalDataRestored=$true;PointerRestored=$true;OfficialVersion='1.6.7';OfficialSource=$script:Expected.previous.sourceCommit;RecoveryPhase='RolledBack';CleanupNotPartOfRecoveryVerdict=$true;OldCleanupStrict=$true;DiagnosticExceptionsAllowed=$false}
+ $cleanup=Uninstall-Scenario $scenario CURRENTUSER '11d-manual-uninstall' $data $restoredData
  return @{Restored=$restored;OriginalFilesRestored=$true;DataPreserved=$true;RecoverySource='byte-identical copy of new installer-generated Recover.ps1';RestoreCmd='inspected exact entry; interactive pause wrapper not executed';CoordinatorSHA256=$operation.CoordinatorSHA256;BackupFilesVerified=$operation.BackupFilesVerified;Cleanup=$cleanup}
 }
 Invoke-Case '12-packaged-recover-conflict-refused' {

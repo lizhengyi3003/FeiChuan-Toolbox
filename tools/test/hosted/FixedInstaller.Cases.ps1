@@ -98,30 +98,43 @@ Invoke-Case '07-formal-167-to-candidate-168' {
  Assert-Fixture ($seed.ExitCode -eq 0) 'Official 1.6.7 guest seed failed'
  $old=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.7' $script:Expected.previous.sourceCommit
  $script:upgradeData=Seed-Data $script:upgradeScenario
+ $beforeUpgrade=Save-DataEvidenceComparison $script:upgradeScenario '07-before-upgrade'
+ Assert-DataPhaseUnchanged $script:SeedEvidence[$script:upgradeScenario.Name] $beforeUpgrade '07-seed-to-before-upgrade' -FileTimes
  $r=Run-Setup candidate $script:upgradeScenario CURRENTUSER '07b-upgrade-168'
  Assert-Fixture ($r.ExitCode -eq 0) '1.6.7 to 1.6.8 upgrade failed'
  $new=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
  $op=Find-Operation $script:upgradeScenario $r.Log 'Committed'
  Assert-Fixture (Same-Tree $script:upgradeData (Get-Tree $script:upgradeScenario.Data)) 'Upgrade changed synthetic user data'
+ $script:UpgradeAfterInstallEvidence=Save-DataEvidenceComparison $script:upgradeScenario '07-after-upgrade'
+ Assert-DataPhaseUnchanged $beforeUpgrade $script:UpgradeAfterInstallEvidence '07-upgrade'
  return @{Before=$old;After=$new;DataPreserved=$true;EmbeddedCoordinatorSHA256=$op.CoordinatorSHA256;BackupFilesVerified=$op.BackupFilesVerified}
 }
 Invoke-Case '08-runner-owned-exit-boundary' {
  # This exercises production identity scan functions with an owned real --mcp process.
  # It deliberately exits after a real CIM enumeration; it does not force GetOwnerSid
  # to return the original machine's WBEM error, and is not a real-machine reproduction.
+ $null=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+ $beforeMcp=Save-DataEvidenceComparison $script:upgradeScenario '08-before-mcp'
+ Assert-DataPhaseUnchanged $script:UpgradeAfterInstallEvidence $beforeMcp '08-entry' -FileTimes
  $start=[Diagnostics.ProcessStartInfo]::new()
  $start.FileName=Join-Path $script:upgradeScenario.App 'Engine\TunHotspot.Engine.exe'
  $start.Arguments='--mcp';$start.UseShellExecute=$false;$start.CreateNoWindow=$true
  $start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
  foreach($key in @($start.EnvironmentVariables.Keys)){if([string]$key -match '^(HOSTED_READ_TOKEN|GITHUB_TOKEN|GH_TOKEN|ACTIONS_.*|SYSTEM_ACCESSTOKEN)$'){$start.EnvironmentVariables.Remove([string]$key)}}
  $worker=[Diagnostics.Process]::Start($start)
- $owned=@{PID=$worker.Id;Started=$worker.StartTime.ToUniversalTime().ToString('o');Path=$start.FileName;Role='runner-only MCP fixture';Shutdown='EOF to owned stdin, no name-based kill'}
+ $owned=@{PID=$worker.Id;Started=$worker.StartTime.ToUniversalTime().ToString('o');Path=$start.FileName;Role='runner-only MCP fixture';Shutdown='EOF to owned stdin, no name-based kill';Source=$script:Expected.sourceCommit;Arguments='--mcp';EngineHashMatchesTrusted=$true;DataRootPointerVerified=$true;IdentityVerified=$false;Exited=$false;ExitCode=$null}
  Save-Result '08-owned-worker.process.json' $owned
  $workerOut=$worker.StandardOutput.ReadToEndAsync();$workerErr=$worker.StandardError.ReadToEndAsync()
  $module=$null
  try{
   Start-Sleep -Milliseconds 500
   Assert-Fixture (-not $worker.HasExited) 'Owned MCP fixture exited before controlled boundary'
+  $observed=@(Get-CimInstance Win32_Process -Filter ('ProcessId='+$worker.Id))
+  Assert-Fixture ($observed.Count -eq 1) 'MCP owned process absent from identity query'
+  $row=$observed[0];$owner=Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid
+  $argv=[ToolboxUpgradeNative]::Args($row.CommandLine)
+  Assert-Fixture ($owner.ReturnValue -eq 0 -and $owner.Sid -ceq $script:GuestSid -and $worker.MainModule.FileName.Equals($start.FileName,[StringComparison]::OrdinalIgnoreCase) -and $row.ExecutablePath.Equals($start.FileName,[StringComparison]::OrdinalIgnoreCase) -and [Math]::Abs(($worker.StartTime.ToUniversalTime()-$row.CreationDate.ToUniversalTime()).TotalSeconds) -le 0.01 -and $argv.Length -eq 2 -and $argv[0].Equals($start.FileName,[StringComparison]::OrdinalIgnoreCase) -and $argv[1] -ceq '--mcp') 'MCP owned process identity/path/starttime/argv differs'
+  $owned.IdentityVerified=$true
   $t=$null;$e=$null
   $ast=[Management.Automation.Language.Parser]::ParseFile($script:CoordinatorPath,[ref]$t,[ref]$e)
   Assert-Fixture ($e.Count -eq 0) 'Fixed coordinator AST parse failed'
@@ -161,14 +174,23 @@ Invoke-Case '08-runner-owned-exit-boundary' {
  }finally{
   if($module){Remove-Module -ModuleInfo $module -Force -ErrorAction SilentlyContinue}
   if(-not $worker.HasExited){$worker.StandardInput.Close();[void]$worker.WaitForExit(5000)}
-  Assert-Fixture ($worker.HasExited) 'Owned worker remains; stop guest without killing it'
+  $owned.Exited=[bool]$worker.HasExited;$owned.Finished=[DateTimeOffset]::UtcNow.ToString('o')
+  if($owned.Exited){$worker.Refresh();$owned.ExitCode=[int]$worker.ExitCode}
+  Save-Result '08-owned-worker.process.json' $owned
+  Assert-Fixture ($owned.Exited) 'Owned worker remains; stop guest without killing it'
   if($workerOut.Wait(2000)){[IO.File]::WriteAllText((Join-Path $script:Output '08-worker.stdout.txt'),$workerOut.Result,[Text.UTF8Encoding]::new($false))}
   if($workerErr.Wait(2000)){[IO.File]::WriteAllText((Join-Path $script:Output '08-worker.stderr.txt'),$workerErr.Result,[Text.UTF8Encoding]::new($false))}
   $worker.Dispose()
  }
+ $afterMcp=Save-DataEvidenceComparison $script:upgradeScenario '08-after-mcp'
+ Assert-McpStartupDataPhase $beforeMcp $afterMcp $owned '08-owned-mcp-startup'
+ $script:UpgradePostMcpEvidence=$afterMcp
+ $script:UpgradePostMcpTree=@(Get-VerifiedPhaseTree $script:upgradeScenario $afterMcp)
+ $detail|Add-Member -NotePropertyMembers @{DeclaredDataPhaseVerified=$true;AllowedNewFiles=2;OriginalSeedUnchanged=$true}
  return $detail
 }
 Invoke-Case '09-upgrade-uninstall-data' {
- Uninstall-Scenario $script:upgradeScenario CURRENTUSER '09-upgrade-uninstall' $script:upgradeData
+ Assert-Fixture ($null -ne $script:UpgradePostMcpEvidence -and $null -ne $script:UpgradePostMcpTree) 'Verified MCP phase is required; no arbitrary rebaseline'
+ Uninstall-Scenario $script:upgradeScenario CURRENTUSER '09-upgrade-uninstall' $script:UpgradePostMcpTree $script:UpgradePostMcpEvidence
 }
 
