@@ -77,6 +77,7 @@ $script:ExpectedCases=@('01-current-user-clean','02-same-version-shortcut-owners
 $script:TrustedInventories=@{};$script:ScenarioInventory=@{}
 $script:BackupRoots=@((Join-Path $env:ProgramData ('TunHotspot\Installer\'+$script:GuestSid+'\operations')),(Join-Path $env:LOCALAPPDATA 'FeiChuanToolboxInstaller\operations'))
 . (Join-Path $PSScriptRoot 'FixedInstaller.Common.ps1')
+$script:OwnedProcessResults=[Collections.Generic.List[object]]::new();$script:LastFullGuard=$null
 $terminal=$null
 $claim=Join-Path $script:Output 'runtime-claim.json'
 $stream=[IO.FileStream]::new($claim,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
@@ -158,9 +159,7 @@ try{
  $terminal.CandidateSource=$verifiedInputs.sourceCommit
  $terminal.Error=$_.Exception.ToString();$terminal.OriginalFailuresRetained=$true;$terminal.AutomaticRetry=$false
 }finally{
- if($terminal){Save-Result 'suite-result.json' $terminal}
- $inventory=@(Get-ChildItem -LiteralPath $script:Output -File | Where-Object Name -ne 'output-inventory.json' | Sort-Object Name | ForEach-Object {@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}})
- Save-Result 'output-inventory.json' @{CandidateSource=$verifiedInputs.sourceCommit;CandidateTree=$verifiedInputs.sourceTree;TriggerSHA=$verifiedInputs.triggerSHA;TriggerTree=$verifiedInputs.triggerTree;TriggerWorkflowBlob=$verifiedInputs.triggerWorkflowBlob;HarnessSHA=$verifiedInputs.harnessSHA;HarnessTree=$verifiedInputs.harnessTree;HarnessSourceFiles=$verifiedInputs.harnessSourceFiles;RunId=$verifiedInputs.runId;Files=$inventory;ContainsProductPackagesOrConfig=$false;SyntheticFixtureOnly=$true}
+ if($terminal){Save-TerminalEvidence $terminal}
 }
-if(-not $terminal -or $terminal.Error -or $terminal.Failed -gt 0 -or $terminal.NotStarted -gt 0){exit 1}
+if(-not $terminal -or $terminal.Error -or $terminal.Failed -gt 0 -or $terminal.NotStarted -gt 0 -or -not $terminal.EvidenceComplete){exit 1}
 if(-not $terminal.Success -or -not $terminal.RequiredCoverageComplete){exit 2}

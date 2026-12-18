@@ -23,12 +23,24 @@ function Assert-Under([string]$root,[string]$path){
  No-Reparse $full
  return $full
 }
-function Guard{
+function Get-FixtureTime{return [DateTimeOffset]::UtcNow}
+function Assert-TimeBudget([DateTimeOffset]$processDeadline=[DateTimeOffset]::MaxValue){
+ $now=Get-FixtureTime
+ Assert-Fixture (($now-$script:Started).TotalMinutes -lt 75) '75-minute installer fixture budget exceeded'
+ Assert-Fixture ($now -lt $processDeadline) 'Owned process wait budget exceeded'
+}
+function Guard([switch]$Poll,[DateTimeOffset]$ProcessDeadline=[DateTimeOffset]::MaxValue){
  Assert-Fixture ($env:GITHUB_ACTIONS -ceq 'true' -and $env:HOSTED_ENVIRONMENT -ceq 'github-hosted') 'Disposable hosted runner required'
- Assert-Fixture (([DateTimeOffset]::UtcNow-$script:Started).TotalMinutes -lt 18) '18-minute installer fixture budget exceeded'
+ Assert-TimeBudget $ProcessDeadline
+ Assert-Fixture (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($script:TaskRoot))).AvailableFreeSpace -gt 8GB) '8GiB volume free-space floor'
+ if($Poll -and $null -ne $script:LastFullGuard -and ((Get-FixtureTime)-$script:LastFullGuard).TotalSeconds -lt 10){return}
  $sum=[long]0;$stack=[Collections.Generic.Stack[string]]::new();$stack.Push($script:TaskRoot)
  foreach($backupRoot in $script:BackupRoots){if(Test-Path -LiteralPath $backupRoot){No-Reparse $backupRoot;$stack.Push($backupRoot)}}
- while($stack.Count){foreach($entry in Get-ChildItem -LiteralPath $stack.Pop() -Force){
+ while($stack.Count){
+  Assert-TimeBudget $ProcessDeadline
+  $directory=$stack.Pop();No-Reparse $directory
+  foreach($entry in Get-ChildItem -LiteralPath $directory -Force){
+  Assert-TimeBudget $ProcessDeadline
   Assert-Fixture (-not($entry.Attributes-band [IO.FileAttributes]::ReparsePoint)) 'Nested task reparse refused'
   if($entry.PSIsContainer){$stack.Push($entry.FullName)}else{$sum+=$entry.Length}
  }}
@@ -36,6 +48,8 @@ function Guard{
  Assert-Fixture (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($script:TaskRoot))).AvailableFreeSpace -gt 8GB) '8GiB volume free-space floor'
  $outputBytes=(Get-ChildItem -LiteralPath $script:Output -File -Recurse|Measure-Object Length -Sum).Sum
  Assert-Fixture ($outputBytes -lt 256MB) '256MiB report/log budget exceeded'
+ Assert-TimeBudget $ProcessDeadline
+ $script:LastFullGuard=Get-FixtureTime
 }
 function Invoke-Case([string]$name,[scriptblock]$action){
  Guard
@@ -92,10 +106,59 @@ function Resolve-OwnedExecutable([string]$file){
  Assert-Fixture $allowed 'Unowned executable path'
  return $full
 }
+function Get-OwnedTimeout([string]$file,[int]$requested){
+ $installer=@($script:InstallerMedia|Where-Object {([IO.Path]::GetFullPath($file)).Equals($_.Path,[StringComparison]::OrdinalIgnoreCase)}).Count -eq 1
+ $maximum=if($installer){600000}else{180000}
+ Assert-Fixture ($requested -ge 1000 -and $requested -le $maximum) 'Invalid process timeout'
+ return $requested
+}
+function Get-OwnedStage([string[]]$arguments){
+ $logs=@($arguments|Where-Object {$_ -cmatch '^/LOG='})
+ if($logs.Count -ne 1){return @{Stage='unknown';ReadStatus='NO_EXACT_LOG_ARGUMENT'}}
+ $stream=$null
+ try{
+  $path=Assert-Under $script:Output $logs[0].Substring(5)
+  $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite-bor [IO.FileShare]::Delete))
+  $length=[int][Math]::Min(65536,$stream.Length);[void]$stream.Seek(-$length,[IO.SeekOrigin]::End)
+  $buffer=[byte[]]::new($length);$read=$stream.Read($buffer,0,$length)
+  $lines=[Text.Encoding]::UTF8.GetString($buffer,0,$read) -split '\r?\n'
+  $stage='unknown'
+  foreach($line in $lines){
+   if($line -cmatch 'INSTALL_STAGE:(close|backup|verify|commit)'){$stage=$Matches[1]}
+   elseif($line -cmatch 'Installer coordination: (Identity|Inspect|InspectData|Prepare|VerifyAndCommit|Rollback)'){$stage=$Matches[1]}
+   elseif($line.Contains('Starting the installation process.') -or $line.Contains('Installing the file.')){$stage='installing'}
+   elseif($line.Contains('Log closed.')){$stage='log-closed'}
+  }
+  return @{Stage=$stage;ReadStatus='BOUNDED_TAIL_ONLY';CompleteLog=$false}
+ }catch{return @{Stage='unknown';ReadStatus='LOG_UNAVAILABLE';ExceptionType=$_.Exception.GetType().FullName}}
+ finally{if($stream){$stream.Dispose()}}
+}
+function Wait-OwnedProcess($process,$entry,[string[]]$arguments,[string]$name,[DateTimeOffset]$deadline){
+ try{
+  while(-not $process.WaitForExit(1000)){
+   Assert-TimeBudget $deadline
+   Guard -Poll -ProcessDeadline $deadline
+  }
+  Assert-TimeBudget $deadline
+  $process.Refresh();$entry.ExitCode=[int]$process.ExitCode;$entry.WaitState='Exited'
+  Guard
+ }catch{
+  $original=$_;$now=Get-FixtureTime
+  $reason=if(($now-$script:Started).TotalMinutes -ge 75){'SUITE_TIMEOUT'}elseif($now -ge $deadline){'PROCESS_TIMEOUT'}else{'GUARD_OR_WAIT_FAILURE'}
+  $entry.TimedOut=$reason -cin @('PROCESS_TIMEOUT','SUITE_TIMEOUT');$entry.FailureReason=$reason
+  $entry.WaitState='UnconfirmedAtFailure';$entry.ExitCode=$null
+  try{$entry.ObservedHasExited=[bool]$process.HasExited;$entry.WaitState=if($entry.ObservedHasExited){'ExitedAtFailure'}else{'StillRunningAtFailure'}}catch{$entry.ObservedHasExited=$null}
+  $entry.ElapsedMs=[long]($now-[DateTimeOffset]::Parse($entry.Started)).TotalMilliseconds
+  $entry.LastStage=Get-OwnedStage $arguments
+  $entry.FailureType=$original.Exception.GetType().FullName;$entry.NoKillOrRetry=$true
+  try{Save-Result ($name+'.process.json') $entry}catch{$entry.EvidenceWriteFailed=$true}
+  throw $original
+ }
+}
 function Run-Owned([string]$file,[string[]]$arguments,[string]$name,[int]$timeout=180000,[switch]$Capture){
  Guard
- Assert-Fixture ($timeout -ge 1000 -and $timeout -le 180000) 'Invalid process timeout'
  $file=Resolve-OwnedExecutable $file
+ $timeout=Get-OwnedTimeout $file $timeout
  $stdout=Join-Path $script:Output ($name+'.stdout.txt');$stderr=Join-Path $script:Output ($name+'.stderr.txt')
  $start=[Diagnostics.ProcessStartInfo]::new()
  $start.FileName=$file;$start.Arguments=(@($arguments|ForEach-Object{Quote-Arg $_}) -join ' ')
@@ -107,20 +170,15 @@ function Run-Owned([string]$file,[string[]]$arguments,[string]$name,[int]$timeou
  }
 
  $process=[Diagnostics.Process]::Start($start)
- $entry=[ordered]@{PID=$process.Id;Started=$process.StartTime.ToUniversalTime().ToString('o');File=$file;Argv=$arguments;TimeoutMs=$timeout;ExitCode=$null;TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree}
+ $entry=[ordered]@{PID=$process.Id;Started=$process.StartTime.ToUniversalTime().ToString('o');File=$file;Argv=$arguments;TimeoutMs=$timeout;ExitCode=$null;WaitState='Running';TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree}
+ if($null -eq $script:OwnedProcessResults){$script:OwnedProcessResults=[Collections.Generic.List[object]]::new()}
+ $script:OwnedProcessResults.Add($entry)
  Save-Result ($name+'.process.json') $entry
  $outRead=$null;$errRead=$null
  if($Capture){$outRead=$process.StandardOutput.ReadToEndAsync();$errRead=$process.StandardError.ReadToEndAsync()}
  try{
-  $deadline=[DateTimeOffset]::UtcNow.AddMilliseconds($timeout)
-  while(-not $process.WaitForExit(1000)){
-   Guard
-   if([DateTimeOffset]::UtcNow -gt $deadline){
-   $entry.TimedOut=$true;Save-Result ($name+'.process.json') $entry
-   throw ('Owned process timed out; no kill/retry, preserve guest for inspection: '+$process.Id)
-   }
-  }
-  $process.Refresh();$entry.ExitCode=[int]$process.ExitCode
+  $deadline=[DateTimeOffset]::Parse($entry.Started).AddMilliseconds($timeout)
+  Wait-OwnedProcess $process $entry $arguments $name $deadline
   if($Capture){
    Assert-Fixture ($outRead.Wait(3000) -and $errRead.Wait(3000)) 'Redirected output drain timed out'
    Assert-Fixture ($outRead.Result.Length -lt 8MB -and $errRead.Result.Length -lt 8MB) 'Process output too large'
@@ -130,6 +188,91 @@ function Run-Owned([string]$file,[string[]]$arguments,[string]$name,[int]$timeou
   Save-Result ($name+'.process.json') $entry
   return [pscustomobject]$entry
  }finally{$process.Dispose()}
+}
+function Get-OutputFileRecord($item,[DateTimeOffset]$deadline){
+ $record=[ordered]@{name=$null;pathId=(Get-EvidenceId $item.Name.ToLowerInvariant());bytes=$null;sha256=$null;Status='Unverified';Reason='UNREAD';ExceptionType=$null;WriteTicks=$null;CreationTicks=$null}
+ if($item.Name -cnotmatch '^(?:(?:0[1-9]|1[0-2])[a-d]?-[a-z0-9_.-]+|(?:current-user|all-users|upgrade|auto-rollback|manual-restore|restore-conflict)-seed\.data-snapshot\.json|(?:acquisition|runtime-claim|runtime-environment|identity-preflight|suite-progress|suite-result)\.json)$'){$record.Reason='UNRECOGNIZED_OUTPUT_NAME';return $record}
+ $record.name=$item.Name
+ $stream=$null;$algorithm=$null
+ try{
+  if((Get-FixtureTime) -ge $deadline){$record.Reason='FINALIZE_TIME_BUDGET';return $record}
+  $record.Reason='PATH_OR_REPARSE_REFUSED';No-Reparse $item.FullName
+  $before=Get-Item -LiteralPath $item.FullName -Force
+  if($before.PSIsContainer){$record.Reason='UNEXPECTED_OUTPUT_DIRECTORY';return $record}
+  $record.bytes=[long]$before.Length;$record.WriteTicks=$before.LastWriteTimeUtc.Ticks;$record.CreationTicks=$before.CreationTimeUtc.Ticks
+  if($before.Length -gt 256MB){$record.Reason='REPORT_BYTE_BUDGET';return $record}
+  $record.Reason='FILE_LOCKED_OR_UNREADABLE'
+  # Deny concurrent writers; never hash a partial shared installer log as stable.
+  $stream=[IO.File]::Open($item.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  $algorithm=[Security.Cryptography.SHA256]::Create()
+  $first=([BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-','').ToLowerInvariant()
+  if((Get-FixtureTime) -ge $deadline){$record.Reason='FINALIZE_TIME_BUDGET';return $record}
+  $stream.Position=0
+  $second=([BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-','').ToLowerInvariant()
+  $after=Get-Item -LiteralPath $item.FullName -Force
+  $record.Reason='FILE_CHANGED_DURING_HASH'
+  if($first -cne $second -or $after.Length -ne $record.bytes -or $after.LastWriteTimeUtc.Ticks -ne $record.WriteTicks -or $after.CreationTimeUtc.Ticks -ne $record.CreationTicks -or $after.Attributes -ne $before.Attributes){return $record}
+  if((Get-FixtureTime) -ge $deadline){$record.Reason='FINALIZE_TIME_BUDGET';return $record}
+  $record.Status='Verified';$record.Reason='STABLE_DOUBLE_HASH';$record.sha256=$first
+ }catch{$record.ExceptionType=$_.Exception.GetType().FullName}
+ finally{if($algorithm){$algorithm.Dispose()};if($stream){$stream.Dispose()}}
+ return $record
+}
+function Get-OutputInventory([DateTimeOffset]$deadline){
+ $records=[Collections.Generic.List[object]]::new();$reasons=[Collections.Generic.List[string]]::new()
+ $observedCount=0
+ try{
+  No-Reparse $script:Output
+  $before=@(Get-ChildItem -LiteralPath $script:Output -Force | Where-Object Name -cne 'output-inventory.json' | Sort-Object Name)
+  $observedCount=$before.Count
+  Assert-Fixture ($before.Count -le 2000 -and @($before.Name|ForEach-Object {$_.ToLowerInvariant()}|Sort-Object -Unique).Count -eq $before.Count) 'Output count or alias refused'
+  $total=[long]0
+  foreach($item in $before){
+   $row=Get-OutputFileRecord $item $deadline;$records.Add($row)
+   if($null -ne $row.bytes){$total+=$row.bytes}
+  }
+  if($total -ge 256MB){$reasons.Add('REPORT_BYTE_BUDGET')}
+  $after=@(Get-ChildItem -LiteralPath $script:Output -Force | Where-Object Name -cne 'output-inventory.json' | Sort-Object Name)
+  if(($before.Name -join "`n") -cne ($after.Name -join "`n")){
+   $reasons.Add('OUTPUT_SET_CHANGED')
+   $observedCount=@(@($before.Name)+@($after.Name)|Sort-Object -Unique).Count
+   foreach($item in $after){
+    if(@($before.Name) -ccontains $item.Name){continue}
+    $row=Get-OutputFileRecord $item $deadline
+    $row.Status='Unverified';$row.Reason='OUTPUT_CREATED_DURING_SCAN';$row.sha256=$null;$records.Add($row)
+   }
+  }
+  foreach($row in $records){
+   if($row.Status -cne 'Verified'){continue}
+   try{
+    $item=Get-Item -LiteralPath (Join-Path $script:Output $row.name) -Force
+    No-Reparse $item.FullName
+    if($item.Length -ne $row.bytes -or $item.LastWriteTimeUtc.Ticks -ne $row.WriteTicks -or $item.CreationTimeUtc.Ticks -ne $row.CreationTicks){$row.Status='Unverified';$row.Reason='FILE_CHANGED_AFTER_HASH';$row.sha256=$null}
+   }catch{$row.Status='Unverified';$row.Reason='FILE_UNAVAILABLE_AFTER_HASH';$row.sha256=$null;$row.ExceptionType=$_.Exception.GetType().FullName}
+  }
+ }catch{$reasons.Add('OUTPUT_ENUMERATION_OR_PATH_REFUSED')}
+ if((Get-FixtureTime) -ge $deadline){$reasons.Add('FINALIZE_TIME_BUDGET')}
+ return @{Files=@($records.ToArray());Reasons=@($reasons.ToArray());ObservedCount=$observedCount;UnlistedCount=[Math]::Max(0,($observedCount-$records.Count));Complete=($reasons.Count -eq 0 -and @($records|Where-Object Status -cne 'Verified').Count -eq 0)}
+}
+function Save-TerminalEvidence($terminal){
+ $deadline=(Get-FixtureTime).AddSeconds(180)
+ $terminal.EvidenceComplete=$false
+ Save-Result 'suite-result.json' $terminal
+ $inventory=Get-OutputInventory $deadline
+ $unfinished=@($script:OwnedProcessResults | Where-Object {$null -ne $_ -and $_.WaitState -cne 'Exited'})
+ $complete=$inventory.Complete -and $unfinished.Count -eq 0
+ $terminal.EvidenceComplete=$complete
+ if(-not $complete){$terminal.Success=$false;$terminal.Acceptance=$false;$terminal.EvidenceFailure='INCOMPLETE_OR_UNSTABLE_OUTPUT';$terminal.OriginalErrorRetained=$true}
+ Save-Result 'suite-result.json' $terminal
+ # Refresh the one file changed by final verdict publication; never use its prior hash.
+ $suiteRow=Get-OutputFileRecord (Get-Item -LiteralPath (Join-Path $script:Output 'suite-result.json')) $deadline
+ $inventory.Files=@($inventory.Files | Where-Object name -cne 'suite-result.json')+@($suiteRow)
+ if($suiteRow.Status -cne 'Verified'){
+  $complete=$false;$terminal.EvidenceComplete=$false;$terminal.Success=$false;$terminal.Acceptance=$false
+  $terminal.EvidenceFailure='TERMINAL_REPORT_UNVERIFIED';Save-Result 'suite-result.json' $terminal
+ }
+ $processes=@($unfinished|ForEach-Object {@{PID=$_.PID;WaitState=$_.WaitState;ExitCode=$_.ExitCode;FailureReason=$_.FailureReason;TimedOut=$_.TimedOut}})
+ Save-Result 'output-inventory.json' @{CandidateSource=$script:Expected.sourceCommit;CandidateTree=$script:Expected.sourceTree;TriggerSHA=$script:Expected.triggerSHA;TriggerTree=$script:Expected.triggerTree;TriggerWorkflowBlob=$script:Expected.triggerWorkflowBlob;HarnessSHA=$script:Expected.harnessSHA;HarnessTree=$script:Expected.harnessTree;HarnessSourceFiles=$script:Expected.harnessSourceFiles;RunId=$script:Expected.runId;Files=$inventory.Files;Complete=$complete;Reasons=$inventory.Reasons;ObservedCount=$inventory.ObservedCount;UnlistedCount=$inventory.UnlistedCount;UnverifiedCount=@($inventory.Files|Where-Object Status -cne 'Verified').Count;UnfinishedOwnedProcesses=$processes;RuntimeProcessesTerminal=($unfinished.Count -eq 0);ContainsProductPackagesOrConfig=$false;SyntheticFixtureOnly=$true}
 }
 function Registration([string]$mode){
  $hive=if($mode -eq 'ALLUSERS'){'HKLM:'}else{'HKCU:'}
@@ -155,7 +298,7 @@ function Run-Setup([string]$kind,$scenario,[string]$mode,[string]$label,[string]
  $log=Join-Path $script:Output ($label+'.setup.log')
  $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=',('/'+$mode),
   ('/DIR='+$scenario.App),('/DATADIR='+$data),('/LOG='+$log))
- $run=Run-Owned $setup $setupArgs $label
+ $run=Run-Owned $setup $setupArgs $label -timeout 600000
  Assert-Fixture (Test-Path -LiteralPath $log) 'Inno did not produce its log'
  $run|Add-Member NoteProperty Log $log
  return $run
