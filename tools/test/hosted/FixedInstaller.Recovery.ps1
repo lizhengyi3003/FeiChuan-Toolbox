@@ -14,6 +14,7 @@ Invoke-Case '10-commit-failure-auto-rollback' {
  Assert-Fixture (-not(Test-Path -LiteralPath $neverParent) -and -not(Test-Path -LiteralPath $requested)) 'Natural-failure parent must never have existed'
  Save-Result '10-baseline.json' @{App=$before;Data=$data;Registration=$registration;PointerSHA256=$pointerHash;RequestedData=$requested;ParentAbsent=$true;Source=$script:Expected.previous.sourceCommit}
  $r=Run-Setup candidate $scenario CURRENTUSER '10b-commit-parent-failure' $requested
+ $null=Save-DataEvidenceComparison $scenario '10-after-auto-rollback-before-old-uninstall'
  Assert-Fixture ($r.ExitCode -ne 0) 'Natural Commit failure unexpectedly succeeded'
  $text=[IO.File]::ReadAllText($r.Log)
  $last=-1
@@ -61,6 +62,7 @@ Invoke-Case '11-packaged-recover-positive' {
  Assert-Fixture ((Get-FileHash -LiteralPath $copied).Hash.ToLowerInvariant() -eq $script:Expected.coordinator.sha256) 'Copied Recover differs'
  $operation.Recover=$copied
  $recovered=Run-Recover $operation '11c-manual-recover'
+ $null=Save-DataEvidenceComparison $scenario '11-after-manual-recovery-before-old-uninstall'
  Assert-Fixture ($recovered.Process.ExitCode -eq 0 -and $recovered.Result.Success -eq $true) 'Packaged new Recover failed'
  Assert-Fixture (Same-Tree $before (Get-Tree $scenario.App)) 'Manual recovery did not restore original program files'
  $restored=Verify-Installed $scenario CURRENTUSER '1.6.7' $script:Expected.previous.sourceCommit
@@ -84,6 +86,7 @@ Invoke-Case '12-packaged-recover-conflict-refused' {
  [IO.File]::AppendAllText($file,([Environment]::NewLine+' '),[Text.UTF8Encoding]::new($false))
  $changed=Get-Tree $scenario.App
  $recovered=Run-Recover $operation '12c-conflict-recover'
+ $null=Save-DataEvidenceComparison $scenario '12-after-conflict-refusal'
  Assert-Fixture ($recovered.Process.ExitCode -ne 0 -and $recovered.Result.Success -eq $false) 'Later-change conflict was ignored'
  Assert-Fixture ($recovered.Result.Message -match '程序在本次安装后已变化') 'Unexpected recovery refusal reason'
  Assert-Fixture (Same-Tree $changed (Get-Tree $scenario.App)) 'Conflict refusal overwrote later guest changes'

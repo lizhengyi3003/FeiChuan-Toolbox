@@ -164,6 +164,10 @@ function Seed-Data($scenario){
  $path=Assert-Under $scenario.Data (Join-Path $scenario.Data 'synthetic-retention-proof.txt')
  Assert-Fixture (-not(Test-Path -LiteralPath $path)) 'Retention seed already exists'
  [IO.File]::WriteAllText($path,('synthetic-fixture-only:'+ $script:Expected.runId),[Text.UTF8Encoding]::new($false))
+ $seedEvidence=Save-DataEvidence $scenario ($scenario.Name+'-seed')
+ if($null -eq $script:SeedEvidence){$script:SeedEvidence=@{}}
+ Assert-Fixture (-not $script:SeedEvidence.ContainsKey($scenario.Name)) 'Seed evidence already registered'
+ $script:SeedEvidence[$scenario.Name]=$seedEvidence
  return Get-Tree $scenario.Data
 }
 function Get-Tree([string]$root){
@@ -185,6 +189,187 @@ function Same-Tree($left,$right){
   if($found.Count -ne 1 -or $found[0].Hash -cne $item.Hash -or $found[0].Bytes -ne $item.Bytes){return $false}
  }
  return $true
+}
+function Get-EvidenceId([string]$text){
+ $algorithm=[Security.Cryptography.SHA256]::Create()
+ try{return ([BitConverter]::ToString($algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))).Replace('-','').ToLowerInvariant()}
+ finally{$algorithm.Dispose()}
+}
+function Get-EvidenceRole([string]$relative){
+ if($relative -ceq '.feichuan-data-owner'){return 'OwnerMarker'}
+ if($relative -ceq 'synthetic-retention-proof.txt'){return 'RetentionSentinel'}
+ if($relative -ceq '.toolbox-installing.json'){return 'InstallGate'}
+ if($relative -cmatch '^diagnostics/[0-9]{8}-[0-9]{6}-[a-f0-9]{12}\.json$'){return 'DiagnosticJson'}
+ if($relative -ceq 'legacy-operations/operations.jsonl' -or $relative -ceq 'legacy-operations/operations.jsonl.previous'){return 'LegacyOperations'}
+ return 'Unknown'
+}
+function Get-EvidenceItem([string]$path){
+ try{$attributes=[IO.File]::GetAttributes($path)}catch{
+  $errorObject=$_.Exception;while($errorObject.InnerException){$errorObject=$errorObject.InnerException}
+  if($errorObject -is [IO.FileNotFoundException] -or $errorObject -is [IO.DirectoryNotFoundException]){return $null}
+  throw 'Data evidence item cannot be read'
+ }
+ Assert-Fixture (($attributes-band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Data evidence reparse refused'
+ $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+ Assert-Fixture ($item -is [IO.FileInfo] -or $item -is [IO.DirectoryInfo]) 'Data evidence unsupported item type'
+ return $item
+}
+function Get-EvidenceEntry([string]$path,[string]$key,[string]$role,[string]$display){
+ $item=Get-EvidenceItem $path
+ if($null -eq $item){return [pscustomobject][ordered]@{PathId=$key;Label=$display;Role=$role;Exists=$false;Type='Missing';Attributes=$null;Bytes=$null;SHA256=$null;WriteTicks=$null;CreationTicks=$null}}
+ No-Reparse $path
+ $directory=$item.PSIsContainer
+ $length=$null;$hash=$null
+ $attributes=[long]$item.Attributes;$write=$item.LastWriteTimeUtc.Ticks;$created=$item.CreationTimeUtc.Ticks
+ if(-not $directory){
+  $length=[long]$item.Length
+  Assert-Fixture ($length -le 32MB) 'Data evidence file byte budget exceeded'
+  $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  $algorithm=[Security.Cryptography.SHA256]::Create()
+  try{$hash=([BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-','').ToLowerInvariant()}
+  finally{$algorithm.Dispose();$stream.Dispose()}
+ }
+ $after=Get-EvidenceItem $path
+ Assert-Fixture ($null -ne $after -and $after.PSIsContainer -eq $directory -and [long]$after.Attributes -eq $attributes -and $after.LastWriteTimeUtc.Ticks -eq $write -and $after.CreationTimeUtc.Ticks -eq $created) 'Data evidence changed during read'
+ if(-not $directory){Assert-Fixture ($after.Length -eq $length) 'Data evidence length changed during read'}
+ $kind=if($directory){'Directory'}else{'File'}
+ return [pscustomobject][ordered]@{PathId=$key;Label=$display;Role=$role;Exists=$true;Type=$kind;Attributes=$attributes;Bytes=$length;SHA256=$hash;WriteTicks=$write;CreationTicks=$created}
+}
+function Get-DataEvidenceScan($scenario){
+ $deadline=[DateTimeOffset]::UtcNow.AddSeconds(30)
+ [void](Assert-Under $script:GuestRoot $scenario.Root)
+ Assert-Fixture ([IO.Path]::GetFullPath($scenario.Data).Equals((Join-Path $scenario.Root 'data'),[StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFullPath($scenario.App).Equals((Join-Path $scenario.Root 'app'),[StringComparison]::OrdinalIgnoreCase)) 'Data evidence scenario roots differ'
+ No-Reparse $scenario.Root;No-Reparse $scenario.Data;No-Reparse $scenario.App
+ $root=Get-EvidenceEntry $scenario.Data 'data-root' 'DataRoot' 'data'
+ $entries=[Collections.Generic.List[object]]::new()
+ $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+ $stack=[Collections.Generic.Stack[string]]::new()
+ if($root.Exists){
+  Assert-Fixture ($root.Type -ceq 'Directory') 'Data evidence root is not a directory'
+  $stack.Push($scenario.Data)
+ }
+ $totalBytes=[long]0
+ while($stack.Count){
+  $directory=$stack.Pop();No-Reparse $directory
+  foreach($item in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop | Sort-Object Name)){
+   Assert-Fixture ([DateTimeOffset]::UtcNow -lt $deadline) 'Data evidence scan time budget exceeded'
+   Assert-Fixture (($item.Attributes-band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Data evidence nested reparse refused'
+   $full=Assert-Under $scenario.Data $item.FullName
+   $relative=$full.Substring($scenario.Data.TrimEnd('\').Length+1).Replace('\','/')
+   Assert-Fixture ($seen.Add($relative)) 'Data evidence name alias or duplicate'
+   foreach($part in $relative.Split('/')){Assert-Fixture ($part -and $part -notin @('.','..') -and $part -notmatch '[. ]$') 'Data evidence noncanonical name'}
+   $id=Get-EvidenceId $relative.ToLowerInvariant()
+   $role=Get-EvidenceRole $relative
+   $display=if($role -eq 'Unknown' -or $role -eq 'DiagnosticJson'){$role+':'+$id}else{$relative}
+   $entry=Get-EvidenceEntry $full $id $role $display
+   Assert-Fixture $entry.Exists 'Data evidence item disappeared during enumeration'
+   $entries.Add($entry)
+   if($entry.Type -ceq 'Directory'){$stack.Push($full)}else{$totalBytes+=$entry.Bytes}
+   Assert-Fixture ($entries.Count -le 5000 -and $totalBytes -le 64MB) 'Data evidence scan budget exceeded'
+  }
+ }
+ $pointer=Join-Path $scenario.App ('user-data-'+$script:GuestSid+'.path')
+ $pointerEntry=Get-EvidenceEntry $pointer 'app-pointer' 'AppPointer' 'app/user-data-<owner>.path'
+ return [pscustomobject][ordered]@{Root=$root;Entries=@($entries.ToArray() | Sort-Object PathId);Pointer=$pointerEntry}
+}
+function Get-DataEvidenceMap($snapshot){
+ Assert-Fixture ($null -ne $snapshot -and $null -ne $snapshot.Root -and $null -ne $snapshot.Pointer -and $snapshot.Entries -is [Array]) 'Data evidence array or root missing'
+ $map=@{}
+ foreach($entry in @($snapshot.Root)+@($snapshot.Pointer)+@($snapshot.Entries)){
+  Assert-Fixture ($null -ne $entry -and $entry.PathId -and -not $map.ContainsKey($entry.PathId)) 'Data evidence duplicate identity'
+  Assert-Fixture ($entry.Exists -is [bool] -and $entry.Type -cin @('File','Directory','Missing')) 'Data evidence invalid type'
+  Assert-Fixture (($entry.Exists -and $entry.Type -cne 'Missing') -or (-not $entry.Exists -and $entry.Type -ceq 'Missing')) 'Data evidence existence differs from type'
+  if($entry.Type -ceq 'File'){Assert-Fixture ($entry.Bytes -ge 0 -and $entry.SHA256 -cmatch '^[a-f0-9]{64}$') 'Data evidence file metadata missing'}
+  $map[$entry.PathId]=$entry
+ }
+ return $map
+}
+function Get-DataEvidenceDelta($before,$after){
+ $left=Get-DataEvidenceMap $before;$right=Get-DataEvidenceMap $after
+ $added=@();$removed=@();$content=@();$types=@();$attributes=@()
+ foreach($id in @(@($left.Keys)+@($right.Keys) | Sort-Object -Unique)){
+  $old=$left[$id];$new=$right[$id]
+  $was=$null -ne $old -and $old.Exists;$now=$null -ne $new -and $new.Exists
+  $row=[ordered]@{PathId=$id;Before=$old;After=$new}
+  if(-not $was -and $now){$added+=@($row);continue}
+  if($was -and -not $now){$removed+=@($row);continue}
+  if(-not $was){continue}
+  if($old.Type -cne $new.Type){$types+=@($row);continue}
+  if($old.Type -ceq 'File' -and ($old.Bytes -ne $new.Bytes -or $old.SHA256 -cne $new.SHA256)){$content+=@($row)}
+  if($old.Attributes -ne $new.Attributes){$attributes+=@($row)}
+ }
+ return [ordered]@{Added=@($added);Removed=@($removed);ContentChanged=@($content);TypeChanged=@($types);AttributesChanged=@($attributes);ReadErrors=@();RootExistenceChanged=($before.Root.Exists -ne $after.Root.Exists);Identical=($added.Count+$removed.Count+$content.Count+$types.Count+$attributes.Count -eq 0);SuccessConditionChanged=$false}
+}
+function Get-DataDiagnosticSummary($scenario,$scan){
+ $summary=[ordered]@{CandidateFiles=0;ParsedRecords=0;ParseFailures=0;LaunchStartedRecords=0;KnownVersionLaunchRecords=0;DiagnosticJsonRecords=0;LegacyOperationsRecords=0;RawContentEmitted=$false}
+ $diagnosticPaths=@{}
+ if(@($scan.Entries | Where-Object Role -eq 'DiagnosticJson').Count){
+  $directory=Join-Path $scenario.Data 'diagnostics';No-Reparse $directory
+  foreach($file in Get-ChildItem -LiteralPath $directory -File -Force){
+   Assert-Fixture (($file.Attributes-band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Diagnostic evidence reparse refused'
+   $id=Get-EvidenceId ('diagnostics/'+$file.Name).ToLowerInvariant()
+   Assert-Fixture (-not $diagnosticPaths.ContainsKey($id)) 'Diagnostic evidence duplicate identity'
+   $diagnosticPaths[$id]='diagnostics/'+$file.Name
+  }
+ }
+ foreach($entry in $scan.Entries){
+  if($entry.Type -cne 'File' -or $entry.Role -cnotin @('DiagnosticJson','LegacyOperations')){continue}
+  $summary.CandidateFiles++
+  if($entry.Role -ceq 'LegacyOperations'){$relative=$entry.Label}else{
+   Assert-Fixture ($diagnosticPaths.ContainsKey($entry.PathId)) 'Diagnostic evidence identity changed'
+   $relative=$diagnosticPaths[$entry.PathId]
+  }
+  $path=Assert-Under $scenario.Data (Join-Path $scenario.Data $relative)
+  $bytes=[IO.File]::ReadAllBytes($path)
+  Assert-Fixture ($bytes.Length -eq $entry.Bytes) 'Diagnostic evidence length changed'
+  $algorithm=[Security.Cryptography.SHA256]::Create()
+  try{$hash=([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()}finally{$algorithm.Dispose()}
+  Assert-Fixture ($hash -ceq $entry.SHA256) 'Diagnostic evidence content changed'
+  try{$text=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xFEFF)}catch{$summary.ParseFailures++;continue}
+  $records=if($entry.Role -ceq 'LegacyOperations'){@($text -split '\r?\n' | Where-Object {$_})}else{@($text)}
+  foreach($record in $records){
+   try{$value=$record | ConvertFrom-Json -ErrorAction Stop}catch{$summary.ParseFailures++;continue}
+   if($null -eq $value -or $value -isnot [pscustomobject]){$summary.ParseFailures++;continue}
+   $summary.ParsedRecords++
+   if($entry.Role -ceq 'LegacyOperations'){
+    $summary.LegacyOperationsRecords++;$launch=$value.action -is [string] -and $value.action -ceq 'launch-started';$version=$value.details.version
+   }else{
+    $summary.DiagnosticJsonRecords++;$launch=$value.Operation -is [string] -and $value.Operation -ceq 'launch-started';$version=$value.Version
+   }
+   if($launch){$summary.LaunchStartedRecords++;if($version -is [string] -and $version -cmatch '^1\.6\.[78](?:\+[a-f0-9]{40})?$'){$summary.KnownVersionLaunchRecords++}}
+  }
+ }
+ return $summary
+}
+function Get-StableDataEvidence($scenario){
+ $first=Get-DataEvidenceScan $scenario
+ [void](Get-DataEvidenceMap $first)
+ $diagnostics=Get-DataDiagnosticSummary $scenario $first
+ $second=Get-DataEvidenceScan $scenario
+ [void](Get-DataEvidenceMap $second)
+ $firstHash=Get-EvidenceId ($first | ConvertTo-Json -Depth 12 -Compress)
+ $secondHash=Get-EvidenceId ($second | ConvertTo-Json -Depth 12 -Compress)
+ Assert-Fixture ($firstHash -ceq $secondHash) 'Data evidence tree unstable between scans'
+ return [pscustomobject][ordered]@{Root=$first.Root;Entries=@($first.Entries);Pointer=$first.Pointer;Stable=$true;ScanSHA256=$firstHash;Diagnostics=$diagnostics;RawPathsEmitted=$false;RawContentEmitted=$false}
+}
+function Save-DataEvidence($scenario,[string]$label){
+ Assert-Fixture ($label -cmatch '^[a-zA-Z0-9-]+$') 'Invalid data evidence label'
+ $path=Join-Path $script:Output ($label+'.data-snapshot.json')
+ Assert-Fixture (-not(Test-Path -LiteralPath $path)) 'Data evidence output already exists'
+ try{
+  $snapshot=Get-StableDataEvidence $scenario
+  Save-Result ($label+'.data-snapshot.json') $snapshot
+  return $snapshot
+ }catch{
+  Save-Result ($label+'.data-read-failure.json') @{SnapshotComplete=$false;ReadErrors=@(@{Reason='SNAPSHOT_REFUSED_OR_UNSTABLE';ExceptionType=$_.Exception.GetType().FullName});RawPathsEmitted=$false;RawContentEmitted=$false}
+  throw 'Synthetic data evidence capture refused; original failure retained separately'
+ }
+}
+function Save-DataEvidenceComparison($scenario,[string]$label){
+ $snapshot=Save-DataEvidence $scenario $label
+ Assert-Fixture ($null -ne $script:SeedEvidence -and $script:SeedEvidence.ContainsKey($scenario.Name)) 'Missing original seed evidence'
+ Save-Result ($label+'.seed-delta.json') (Get-DataEvidenceDelta $script:SeedEvidence[$scenario.Name] $snapshot)
+ return $snapshot
 }
 function Read-ManagedManifest([string]$root,[int]$expectedCount){
  $manifest=Assert-Under $root (Join-Path $root 'files.sha256')
@@ -278,7 +463,18 @@ function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore){
  $uninstaller=$r.Uninstall.Trim('"')
  Assert-Fixture ([IO.Path]::GetFullPath($uninstaller).Equals((Join-Path $scenario.App 'unins000.exe'),[StringComparison]::OrdinalIgnoreCase)) 'Uninstall executable not owned by scenario'
  $log=Join-Path $script:Output ($label+'.uninstall.log')
- $run=Run-Owned $uninstaller @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG='+$log)) $label
+ $beforeEvidence=Save-DataEvidenceComparison $scenario ($label+'-before-uninstall')
+ $run=$null;$runFailure=$null;$evidenceFailure=$null
+ try{$run=Run-Owned $uninstaller @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG='+$log)) $label}
+ catch{$runFailure=$_}
+ finally{
+  try{
+   $afterEvidence=Save-DataEvidenceComparison $scenario ($label+'-after-uninstall')
+   Save-Result ($label+'.uninstall-delta.json') (Get-DataEvidenceDelta $beforeEvidence $afterEvidence)
+  }catch{$evidenceFailure=$_}
+ }
+ if($runFailure){throw $runFailure}
+ if($evidenceFailure){throw $evidenceFailure}
  Assert-Fixture ($run.ExitCode -eq 0) 'Guest uninstall failed'
  Assert-Fixture (-not(Registration $mode) -and -not(Test-Path -LiteralPath (Join-Path $scenario.App 'TunHotspot.exe'))) 'Guest install/registration remains'
  $checked=Assert-ManagedFilesAbsent $scenario.App $script:ScenarioInventory[$scenario.App]
