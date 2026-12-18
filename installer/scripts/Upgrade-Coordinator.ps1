@@ -172,34 +172,114 @@ function Payload([string]$file){
  }
  return $items
 }
+function Open-OwnedProcess([int]$ProcessId) {
+ if($ProcessId -le 0){throw '进程编号无效，已停止身份核对。'}
+ try{return [Diagnostics.Process]::GetProcessById($ProcessId)}
+ catch [ArgumentException]{return $null} # Only a PID which no longer exists is absent.
+}
+function Process-CheckException($record) {
+ $exception=$record.Exception
+ while($exception.InnerException){$exception=$exception.InnerException}
+ return $exception
+}
+function Process-CheckMessage([string]$step,[int]$processId,$record) {
+ $exception=Process-CheckException $record
+ $native=''
+ if($exception -is [Microsoft.Management.Infrastructure.CimException]){
+  $native='；CIM='+$exception.NativeErrorCode
+  if($exception.NativeErrorCode -eq [Microsoft.Management.Infrastructure.NativeErrorCode]::NotFound){$native+='；WBEM=0x80041002'}
+  elseif($exception.NativeErrorCode -eq [Microsoft.Management.Infrastructure.NativeErrorCode]::AccessDenied){$native+='；WBEM=0x80041003'}
+ }elseif($exception -is [ComponentModel.Win32Exception]){$native='；Win32='+$exception.NativeErrorCode}
+ $boundary=if($Action -eq 'Prepare' -and -not $Operation -and -not $state){'尚未备份或替换程序。'}else{'已停止本阶段；保留原备份与恢复记录。'}
+ return ('安装进程检查失败：步骤={0}；PID={1}；HRESULT=0x{2:X8}{3}；{4} {5}' -f $step,$processId,$exception.HResult,$native,$exception.Message,$boundary)
+}
+function Signal-OwnedExit([int]$processId,[long]$started) {
+ $eventName='Local\TunHotspot.Setup.Exit.'+$processId+'.'+$started
+ try{
+  $signal=[Threading.EventWaitHandle]::OpenExisting($eventName)
+  try{return $signal.Set()}finally{$signal.Dispose()}
+ }catch [Threading.WaitHandleCannotBeOpenedException]{return $false}
+}
 function Owned-Processes {
  $allowed=@((Join-Path $Target 'TunHotspot.exe'),(Join-Path $Target 'Engine\TunHotspot.Engine.exe'))
- $found=@()
- foreach($candidate in Get-CimInstance Win32_Process -Filter "Name='TunHotspot.exe' OR Name='TunHotspot.Engine.exe'"){
-  if(-not $candidate.ExecutablePath -or $allowed -notcontains $candidate.ExecutablePath){continue}
-  $owner=(Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid).Sid
-  if($owner -ne $sid){throw "其他账户的工具箱正在使用此目录（PID $($candidate.ProcessId)），已停止。"}
-  $arguments=[ToolboxUpgradeNative]::Args($candidate.CommandLine)
-  $role='界面'
-  if($candidate.Name -eq 'TunHotspot.Engine.exe'){
-   if($arguments.Length -eq 2 -and $arguments[1] -eq '--mcp'){$role='Codex 分析桥接'}
-   elseif($arguments.Length -eq 4 -and $arguments[1] -eq '--hotspot-worker'){$role='热点状态工作进程'}
-   else{throw "工具箱正在执行其他任务（PID $($candidate.ProcessId)），请等待完成后重试。"}
-  }
-  $process=[Diagnostics.Process]::GetProcessById([int]$candidate.ProcessId)
+ # A transient exit invalidates the whole snapshot, never just its owner check.
+ for($scan=1;$scan -le 3;$scan++){
+  $found=@();$returned=$false;$raced=$false;$step='enumerate';$processId=0
   try{
-   [void]$process.Handle
-   if($process.MainModule.FileName -ne $candidate.ExecutablePath -or [Math]::Abs(($process.StartTime.ToUniversalTime()-$candidate.CreationDate.ToUniversalTime()).TotalSeconds) -gt 0.01){throw '进程身份在检查期间变化，请重试。'}
-   $found+=@{Process=$process;Role=$role;Started=$process.StartTime.ToUniversalTime().Ticks}
-  }catch{$process.Dispose();throw}
+   foreach($candidate in Get-CimInstance Win32_Process -Filter "Name='TunHotspot.exe' OR Name='TunHotspot.Engine.exe'"){
+    $processId=[int]$candidate.ProcessId
+    if($candidate.ExecutablePath -and $allowed -notcontains $candidate.ExecutablePath){continue}
+    $process=$null;$retained=$false;$step='open'
+    try{
+     $process=Open-OwnedProcess $processId
+     if(-not $process){$raced=$true;break}
+     $step='handle'
+     [void]$process.get_Handle() # Pin this instance before querying the CIM snapshot's owner.
+     if($process.get_HasExited()){$raced=$true;break}
+     $step='identity'
+     if(-not $candidate.ExecutablePath){throw '进程仍在运行但路径不可核对，未安全忽略。'}
+     if($process.get_MainModule().FileName -ne $candidate.ExecutablePath -or
+        [Math]::Abs(($process.get_StartTime().ToUniversalTime()-$candidate.CreationDate.ToUniversalTime()).TotalSeconds) -gt 0.01){
+      throw '进程路径或启动时间在检查期间变化（可能复用 PID），已停止；必须重新核对账户和身份。'
+     }
+     $step='owner'
+     $owner=Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid
+     if($owner.ReturnValue -ne 0){throw ('进程所有者查询返回非零状态（ReturnValue={0}），已停止。' -f $owner.ReturnValue)}
+     if(-not $owner.Sid){throw '进程仍在运行但未返回所有者 SID，已停止。'}
+     if($owner.Sid -ne $sid){throw '其他账户的工具箱正在使用此目录，已停止。'}
+     $step='role'
+     $arguments=[ToolboxUpgradeNative]::Args($candidate.CommandLine)
+     $role='界面'
+     if($candidate.Name -eq 'TunHotspot.Engine.exe'){
+      if($arguments.Length -eq 2 -and $arguments[1] -eq '--mcp'){$role='Codex 分析桥接'}
+      elseif($arguments.Length -eq 4 -and $arguments[1] -eq '--hotspot-worker'){$role='热点状态工作进程'}
+      else{throw '工具箱正在执行其他任务，请等待完成后重试。'}
+     }
+     $found+=@{Process=$process;Role=$role;Started=$process.get_StartTime().ToUniversalTime().Ticks}
+     $retained=$true
+    }catch{
+     $exception=Process-CheckException $_
+     $missingOwner=$step -eq 'owner' -and
+      $exception -is [Microsoft.Management.Infrastructure.CimException] -and
+      $exception.NativeErrorCode -eq [Microsoft.Management.Infrastructure.NativeErrorCode]::NotFound
+     $exitDuringRead=$step -in @('handle','identity','role') -and
+      ($exception -is [InvalidOperationException] -or
+       ($exception -is [ComponentModel.Win32Exception] -and $exception.NativeErrorCode -in @(6,87,1168)))
+     # AccessDenied and live/unverifiable processes must always stop installation.
+     $confirmedExit=$false
+     if(($missingOwner -or $exitDuringRead) -and $process){
+      $originalError=$_
+      try{$confirmedExit=$process.get_HasExited()}
+      catch{throw ((Process-CheckMessage $step $processId $originalError)+' 无法确认进程退出：'+(Process-CheckException $_).Message)}
+     }
+     if($confirmedExit){
+      $raced=$true
+      Write-Host ('INSTALL_STAGE:process-rescan scan={0}/3 step={1} PID={2} HRESULT=0x{3:X8}{4}' -f
+       $scan,$step,$processId,$exception.HResult,$(if($missingOwner){' WBEM=0x80041002 exited=true'}else{' exited=true'}))
+      break
+     }
+     throw
+    }finally{if($process -and -not $retained){$process.Dispose()}}
+   }
+   if(-not $raced){$returned=$true;return $found}
+   Write-Host ('INSTALL_STAGE:process-rescan scan={0}/3 step={1} PID={2} confirmed-exit; discard-snapshot' -f $scan,$step,$processId)
+  }catch{throw (Process-CheckMessage $step $processId $_)}
+  finally{if(-not $returned){foreach($entry in $found){$entry.Process.Dispose()}}}
  }
- return $found
+ throw '进程在 3 次身份核对期间持续退出；已停止进程协调，未跳过账户/路径检查。请待本软件任务稳定后重试。'
 }
+
 function Close-Owned {
  $attempts=0
  for($round=0;$round -lt 8;$round++){
   $processes=@(Owned-Processes)
-  if(-not $processes.Count){Start-Sleep -Milliseconds 400;if(-not @(Owned-Processes).Count){return};continue}
+  if(-not $processes.Count){
+    Start-Sleep -Milliseconds 400
+    $confirmation=@(Owned-Processes)
+    try{if(-not $confirmation.Count){return}}
+    finally{foreach($entry in $confirmation){$entry.Process.Dispose()}}
+    continue
+   }
   if(-not $AllowExit){foreach($entry in $processes){$entry.Process.Dispose()};throw '本软件仍在运行。静默安装需要显式 /CLOSEOWNAPPS=1；交互安装在准备页确认自动退出。'}
   if(++$attempts -gt 3){foreach($entry in $processes){$entry.Process.Dispose()};throw '工具箱进程反复被重新拉起；尚未替换文件，请暂时断开其 Codex MCP 连接后重试。'}
   # Let the UI drain its work and close the owned hotspot worker first.
@@ -208,9 +288,7 @@ function Close-Owned {
    try{
     if($process.HasExited){continue}
     Log-Step '请求退出' ($entry.Role+' PID '+$process.Id)
-    $eventName='Local\TunHotspot.Setup.Exit.'+$process.Id+'.'+$entry.Started
-    $signalled=$false
-    try{$signal=[Threading.EventWaitHandle]::OpenExisting($eventName);try{$signalled=$signal.Set()}finally{$signal.Dispose()}}catch [Threading.WaitHandleCannotBeOpenedException]{}
+    $signalled=Signal-OwnedExit $process.Id $entry.Started
     if($entry.Role -eq '界面' -and $signalled){
      if(-not $process.WaitForExit(20000)){throw '工具箱仍在安全退出。尚未替换文件，请待工具箱退出后重试。'}
      continue

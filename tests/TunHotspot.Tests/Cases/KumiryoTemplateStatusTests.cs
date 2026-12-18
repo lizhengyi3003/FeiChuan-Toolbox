@@ -42,9 +42,11 @@ internal static class KumiryoTemplateStatusTests
         config["patchClashConfig"]!["dns"]!["nameserver"] = new JsonArray("192.0.2.53");
         var differences = KumiryoConfigPlan.Differences(config, template);
         var preview = new KumiryoPreview { Differences = differences };
-        check(differences.Count == 0 && KumiryoTemplateStatus.SettingsTitle(preview) == "持久设置与所选模板一致" &&
+        check(differences.Count == 0 && KumiryoTemplateStatus.SettingsTitle(preview) == "模板声明字段与持久设置一致" &&
             KumiryoTemplateStatus.SettingsBoundary.Contains("不代表曾执行应用") &&
-            KumiryoTemplateStatus.SettingsBoundary.Contains("不代表运行核心已经核验"),
+            KumiryoTemplateStatus.SettingsBoundary.Contains("不代表运行核心已经核验") &&
+            KumiryoTemplateStatus.SettingsBoundary.Contains("未由模板管理的目标字段会保留") &&
+            KumiryoTemplateStatus.SettingsBoundary.Contains("数组按整表替换"),
             "按保留策略一致但从未应用时不伪造应用/运行核验状态");
         check(KumiryoTemplateStatus.SettingsTitle(new() { NeedsAdministrator = true }).Contains("尚待") &&
             KumiryoTemplateStatus.SettingsTitle(new() { Blocks = ["fixture"] }).Contains("未完成"),

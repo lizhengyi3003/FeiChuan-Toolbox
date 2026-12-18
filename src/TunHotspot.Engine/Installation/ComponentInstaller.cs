@@ -57,10 +57,8 @@ internal static class ComponentInstaller
             if (previous is not null) await Stop();
             if (File.Exists(Path.Combine(DataPaths.MachineRoot,"toolbox.db")))
             {
-                var store = new ToolboxStore(DataPaths.MachineRoot,true);
-                using var sourceDb = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder{DataSource=Path.Combine(store.Root,"toolbox.db"),Pooling=false}.ToString()); sourceDb.Open();
-                string backupPath=Path.Combine(DataPaths.MachineRoot,"before-update-"+DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N")+".db");
-                using var backup = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder{DataSource=backupPath,Pooling=false}.ToString()); backup.Open(); sourceDb.BackupDatabase(backup);
+                // Only the new service's OnStart may initialize/migrate the database.
+                ToolboxStore.PrepareComponentUpdate(DataPaths.MachineRoot, Contract.ProductVersion + "-" + stamp);
             }
             File.WriteAllText(PolicyPath, Contract.Encode(new ComponentPolicy(Contract.Version, owner, Contract.ProductVersion)));
             ProtectFile(PolicyPath,true);

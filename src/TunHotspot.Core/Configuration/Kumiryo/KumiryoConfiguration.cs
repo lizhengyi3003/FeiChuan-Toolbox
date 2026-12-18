@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
 
@@ -8,6 +9,9 @@ namespace TunHotspot.Core;
 public static class KumiryoConfiguration
 {
     internal static readonly AsyncLocal<string?> FixtureRoot = new();
+    // Synthetic histories have their own device identity and cannot be replayed as live operations.
+    internal static string OperationDeviceId => FixtureRoot.Value is string fixture
+        ? "fixture-" + Contract.Hash(Path.GetFullPath(fixture)) : Contract.DeviceId;
     public static string Root => FixtureRoot.Value ?? Path.Combine(DataPaths.UserRoot, "KumiryoConfiguration");
     public static string DefaultPreferences => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "com.kumiryo", "Kumiryo", "shared_preferences.json");
     public static KumiryoTarget Discover()
@@ -64,14 +68,17 @@ public static class KumiryoConfiguration
             KumiryoClient.CheckClientIdentity(target);
             string text = KumiryoPrivateFiles.Read(target.Preferences); var preferences = KumiryoConfigPlan.ReadPreferences(text); var config = KumiryoConfigPlan.Settings(preferences);
             result.FileHash = Contract.Hash(text); result.TemplateHash = KumiryoConfigPlan.TemplateHash(template);
+            var evaluation = KumiryoConfigPlan.EvaluateValidated(config, template);
+            result.UnmanagedTargetFieldCount = evaluation.UnmanagedTargetFieldCount;
+            result.PolicyPreservedArrayCount = evaluation.PolicyPreservedArrayCount;
             if (template.PreserveExistingRules && config["globalAddedRules"] is JsonArray { Count: > 0 } rules)
                 result.Rules = rules.Count;
             foreach (var module in KumiryoConfigPlan.Modules)
             {
                 if (!config.ContainsKey(module.Key)) result.Blocks.Add("客户端缺少设置模块：" + module.Name + "，请核对客户端版本。");
             }
-            result.Differences = KumiryoConfigPlan.Differences(config, template);
-            result.Checks = VerifyModules(config, template);
+            result.Differences = evaluation.Differences.ToList();
+            result.Checks = ModuleChecks(result.Differences);
             result.Checks.Add(new("账号、订阅与登录信息", "通过", "保留目标电脑自身的内容，不纳入迁移模板。"));
             result.Checks.Add(new("版本", target.Version == template.SourceVersion ? "通过" : "待核对", $"目标 {target.Version}；模板 {template.SourceVersion}。"));
             if (target.Version != template.SourceVersion) result.Blocks.Add("客户端版本与已验证的模板不同。本版先显示差异和导出，不自动写入未知版本。");
@@ -93,14 +100,16 @@ public static class KumiryoConfiguration
         catch (Exception ex) { result.Blocks.Add(SafeError(ex)); }
         return result;
     }
-    public static List<KumiryoCheck> VerifyModules(JsonObject config, KumiryoTemplate template)
+    public static List<KumiryoCheck> VerifyModules(JsonObject config, KumiryoTemplate template) =>
+        ModuleChecks(KumiryoConfigPlan.Differences(config, template));
+
+    internal static List<KumiryoCheck> ModuleChecks(IReadOnlyList<KumiryoDifference> differences)
     {
-        var differences = KumiryoConfigPlan.Differences(config, template);
         return KumiryoConfigPlan.Modules.Select(module =>
         {
             var path = "/" + module.Key;
             int count = differences.Count(x => x.Path == path || x.Path.StartsWith(path + "/", StringComparison.Ordinal));
-            return new KumiryoCheck(module.Name, count == 0 ? "通过" : "待配置", count == 0 ? "持久设置与模板一致。" : $"有 {count} 处差异。");
+            return new KumiryoCheck(module.Name, count == 0 ? "通过" : "待配置", count == 0 ? "所选模板声明字段按保留策略核对一致。" : $"所选模板声明字段有 {count} 处差异。");
         }).ToList();
     }
     public static KumiryoTemplate Capture(KumiryoTarget target)
@@ -127,23 +136,61 @@ public static class KumiryoConfiguration
             try { if (ReadReport(Path.GetFileName(path)) is KumiryoReport report) result.Add(report); }
             catch (Exception ex) when (ex is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { }
         }
-        return result.OrderByDescending(x => x.Started).Take(30).ToList();
+        // Pending records must not fall outside the visible history limit.
+        return result.OrderByDescending(x => x.BlocksNextOperation).ThenByDescending(x => x.Started).Take(30).ToList();
     }
-    public static string Create(KumiryoPreview preview, KumiryoTemplate template, string kind = "apply", string restoreId = "", bool allowUiStopFallback = false)
+    public static string Create(KumiryoPreview preview, KumiryoTemplate template, string kind = "apply", string restoreId = "", bool allowUiStopFallback = false) =>
+        SaveOperation(PrepareOperation(preview, template, kind, restoreId, allowUiStopFallback));
+
+    internal static KumiryoOperation PrepareOperation(KumiryoPreview preview, KumiryoTemplate template,
+        string kind = "apply", string restoreId = "", bool allowUiStopFallback = false)
     {
         if (kind is not ("apply" or "restore")) throw new InvalidDataException("操作类型无效。");
+        if (kind == "apply") KumiryoConfigPlan.Validate(template);
         if (!preview.CanApply) throw new InvalidOperationException("预检尚未通过。");
         if (preview.TemplateHash != KumiryoConfigPlan.TemplateHash(template)) throw new InvalidOperationException("模板在预览后发生变化，请重新检查。");
-        string? unfinished = History().FirstOrDefault(x => !x.Finished || x.BackupReady && x.WriteStarted && !x.Success && !x.Restored)?.Id;
-        if (unfinished is not null) throw new InvalidOperationException("存在未完成操作，请先检查并恢复该操作。");
-        return SaveOperation(new() { Kind = kind, RestoreId = restoreId, Target = preview.Target, ExpectedHash = preview.FileHash, Template = template, AllowUiStopFallback = allowUiStopFallback });
+        if (PendingOperation() is { } pending)
+            throw new InvalidOperationException(pending.NeedsDnsReview ? DnsReviewPrompt : "存在未完成操作，请先检查并恢复该操作。");
+        return new() { Kind = kind, RestoreId = restoreId, Target = preview.Target,
+            ExpectedHash = preview.FileHash, Template = template, AllowUiStopFallback = allowUiStopFallback };
     }
-    public static string CreateRestore(string id, bool allowUiStopFallback = false)
+    internal static FileStream LockTarget(KumiryoTarget target)
     {
-        var source = ReadOperation(id); var report = ReadReport(id);
-        if (report is not { BackupReady: true, Written: true, Restored: false }) throw new InvalidOperationException("此操作没有可恢复的已写入备份。");
-        ValidateTarget(source.Target);
-        return SaveOperation(new() { Kind = "restore", RestoreId = id, Target = source.Target, Template = source.Template, ExpectedHash = Contract.Hash(KumiryoPrivateFiles.Read(source.Target.Preferences)), AllowUiStopFallback = allowUiStopFallback });
+        KumiryoPrivateFiles.Directory(Root);
+        string path = Path.Combine(Root, Contract.Hash(Path.GetFullPath(target.Preferences).ToLowerInvariant()) + ".lock");
+        KumiryoPrivateFiles.NoLinks(path);
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    public const string DnsReviewPrompt = "请在历史记录中核对 DNS 变化，确认保留当前 DNS 或恢复所选备份后再继续。";
+    public static KumiryoReport? PendingOperation() => History().FirstOrDefault(x => x.BlocksNextOperation);
+
+    public static void ConfirmCurrentDns(string id, DateTimeOffset expectedUpdate)
+    {
+        var op = ReadOperation(id, recovery: true);
+        using var guard = LockTarget(op.Target);
+        var report = ReadReport(id);
+        if (op.Kind != "apply" || !op.Template.PreserveDnsSelection || report is not { NeedsDnsReview: true } ||
+            report.Id != id || report.Updated != expectedUpdate)
+            throw new InvalidOperationException("该记录已变化或不属于 DNS 待核对操作，请刷新后重试。");
+
+        // Acknowledge only the selected history item. No preferences, client or backup writes.
+        report.Phase = KumiryoReport.DnsAcceptedPhase;
+        report.Summary = "已确认保留客户端当前 DNS 选择，未再次写入。原操作的设置与运行核验仍未完成。";
+        report.Events.Add(new(DateTimeOffset.UtcNow, report.Phase, report.Summary));
+        Save(report);
+    }
+
+    public static string CreateRestore(string id, bool allowUiStopFallback = false) =>
+        SaveOperation(PrepareRestore(id, allowUiStopFallback, target => ValidateTarget(target)));
+
+    internal static KumiryoOperation PrepareRestore(string id, bool allowUiStopFallback, Action<KumiryoTarget> validate)
+    {
+        var source = ReadOperation(id, recovery: true); var report = ReadReport(id);
+        if (report is not { BackupReady: true, Written: true, Restored: false } || report.Id != id) throw new InvalidOperationException("此操作没有可恢复的已写入备份。");
+        validate(source.Target);
+        return new() { Kind = "restore", RestoreId = id, Target = source.Target, Template = source.Template,
+            ExpectedHash = Contract.Hash(KumiryoPrivateFiles.Read(source.Target.Preferences)), AllowUiStopFallback = allowUiStopFallback };
     }
     public static bool WorkerAlive(KumiryoReport report)
     {
@@ -200,9 +247,9 @@ public static class KumiryoConfiguration
         if (Contract.Elevated && !Path.GetFullPath(target.Preferences).Equals(Path.GetFullPath(DefaultPreferences), StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("管理员模式只处理当前账户标准 Kumiryo 设置目录；自定义目录请用普通权限执行。");
         ValidateTarget(target);
     }
-    public static void SetCaller(string id)
+    public static void SetCaller(string id, bool recovery = false)
     {
-        var op = ReadOperation(id); op.CallerPid = Environment.ProcessId; op.CallerStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
+        var op = ReadOperation(id, recovery); op.CallerPid = Environment.ProcessId; op.CallerStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
         KumiryoPrivateFiles.Atomic(Path.Combine(JobFolder(id), "request.json"), Contract.Encode(op));
     }
     public static string CreateAdministratorPreview(KumiryoTarget target, KumiryoTemplate template)
@@ -225,10 +272,36 @@ public static class KumiryoConfiguration
         if (preview.NeedsAdministrator) { preview.NeedsAdministrator = false; preview.Blocks.Add("管理员核验仍无法取得所需访问权限，未执行注入。"); }
         KumiryoPrivateFiles.Atomic(Path.Combine(folder, "response.json"), Contract.Encode(preview)); return 0;
     }
+    private static readonly JsonSerializerOptions AdministratorJson = new(Contract.Json)
+    {
+        PropertyNameCaseInsensitive = false,
+        AllowDuplicateProperties = false,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
+    };
+
     public static KumiryoPreview ReadAdministratorPreview(string id)
     {
         if (!Guid.TryParseExact(id, "N", out _)) throw new InvalidDataException("核验编号无效。");
-        return Contract.Decode<KumiryoPreview>(KumiryoPrivateFiles.Read(Path.Combine(Root, "previews", id, "response.json")));
+        string json = KumiryoPrivateFiles.Read(Path.Combine(Root, "previews", id, "response.json"));
+        const string incomplete = "管理员预览信息缺失或不一致，请重新核验。";
+        try
+        {
+            // A missing collection must not inherit the empty default of a new preview.
+            var response = JsonSerializer.Deserialize<JsonElement>(json, AdministratorJson);
+            if (response.ValueKind != JsonValueKind.Object) return new() { Blocks = [incomplete] };
+            var preview = response.Deserialize<KumiryoPreview>(AdministratorJson);
+            if (preview is null) return new() { Blocks = [incomplete] };
+            if (preview.Blocks.Count > 0)
+                return new() { Blocks = preview.Blocks.Select(x => string.IsNullOrWhiteSpace(x) ? incomplete : x).ToList() };
+            if (!response.TryGetProperty("differences", out var differences) || differences.ValueKind != JsonValueKind.Array ||
+                !response.TryGetProperty("blocks", out _) || !response.TryGetProperty("rules", out _) ||
+                !response.TryGetProperty("needsAdministrator", out _) ||
+                !response.TryGetProperty("canApply", out var canApply) || canApply.ValueKind != JsonValueKind.True ||
+                !KumiryoTemplateStatus.AdministratorPreviewComplete(preview))
+                return new() { Blocks = [incomplete] };
+            return preview;
+        }
+        catch (JsonException) { return new() { Blocks = [incomplete] }; }
     }
     internal static string SaveOperation(KumiryoOperation operation)
     {
@@ -236,11 +309,13 @@ public static class KumiryoConfiguration
         KumiryoPrivateFiles.Atomic(Path.Combine(folder, "request.json"), Contract.Encode(operation));
         Save(new() { Id = operation.Id, Phase = "等待执行", Summary = "即将核对当前文件并建立加密备份。" }); return operation.Id;
     }
-    internal static KumiryoOperation ReadOperation(string id)
+    internal static KumiryoOperation ReadOperation(string id, bool recovery = false)
     {
         var operation = Contract.Decode<KumiryoOperation>(KumiryoPrivateFiles.Read(Path.Combine(JobFolder(id), "request.json")));
-        if (operation.Id != id || operation.OwnerSid != Contract.Sid || operation.DeviceId != Contract.DeviceId || operation.Kind is not ("apply" or "restore")) throw new InvalidDataException("操作不属于当前账户或本机。");
-        KumiryoConfigPlan.Validate(operation.Template); return operation;
+        if (operation.Id != id || operation.OwnerSid != Contract.Sid || operation.DeviceId != OperationDeviceId || operation.Kind is not ("apply" or "restore")) throw new InvalidDataException("操作不属于当前账户或本机。");
+        if (recovery || operation.Kind == "restore") KumiryoConfigPlan.ValidateRecoveryRecord(operation.Template);
+        else KumiryoConfigPlan.Validate(operation.Template);
+        return operation;
     }
     internal static void Save(KumiryoReport report)
     {
