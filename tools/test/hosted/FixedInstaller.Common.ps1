@@ -656,18 +656,141 @@ function Verify-Installed($scenario,[string]$mode,[string]$version,[string]$sour
  Assert-Fixture ([IO.File]::ReadAllText($pointer) -eq $scenario.Data) 'Chosen synthetic data root not preserved'
  return @{Version=$version;Source=$source;Files=$verified.Files;ManifestSHA256=$verified.ManifestSHA256;InventoryTrust=$verified.Trust;Mode=$mode;Registration=$r}
 }
-function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore,$expectedPhase=$null){
+
+function Convert-ExactLegacyJson([string]$text,[string[]]$fields){
+ Assert-Fixture ([Text.Encoding]::UTF8.GetByteCount($text) -le 8192) 'Legacy JSON size refused'
+ Add-Type -AssemblyName System.Runtime.Serialization
+ $reader=$null
+ try{
+  $reader=[Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader([Text.Encoding]::UTF8.GetBytes($text),[Xml.XmlDictionaryReaderQuotas]::Max)
+  $doc=[Xml.XmlDocument]::new();$doc.XmlResolver=$null;$doc.Load($reader)
+  foreach($node in $doc.SelectNodes('//*')){
+   if($node.GetAttribute('type') -cne 'object'){continue}
+   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+   foreach($child in $node.ChildNodes){Assert-Fixture ($seen.Add($child.Name)) 'Duplicate legacy JSON key'}
+  }
+  $root=$doc.DocumentElement
+  Assert-Fixture ($root.GetAttribute('type') -ceq 'object' -and $root.ChildNodes.Count -eq $fields.Count) 'Legacy JSON shape differs'
+  foreach($child in $root.ChildNodes){Assert-Fixture ($fields -ccontains $child.Name) 'Legacy JSON field case/name differs'}
+  return ($text|ConvertFrom-Json)
+ }finally{if($reader){$reader.Dispose()}}
+}
+function Get-LegacyTimestamp([string]$value){
+ Assert-Fixture ($value -cmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|[+-]\d\d:\d\d)$') 'Legacy timestamp format differs'
+ return [DateTimeOffset]::Parse($value,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None)
+}
+function Get-LegacyExecWindow([string]$text,$context){
+ Assert-Fixture ($context.TrustedOfficial167 -eq $true -and $context.Source -ceq '429abb37463c13ea8292d45be0bcc3d89cc2f674' -and $context.Version -ceq '1.6.7' -and $context.AppSHA256 -cmatch '^[a-f0-9]{64}$' -and $context.UninstallerSHA256 -cmatch '^[a-f0-9]{64}$' -and $context.UninstallerExitCode -eq 0) 'Legacy official executable context missing'
+ $start=Get-LegacyTimestamp $context.Started;$end=Get-LegacyTimestamp $context.Finished
+ Assert-Fixture ($end -ge $start -and ($end-$start).TotalSeconds -le 180) 'Legacy uninstall observation window differs'
+ $lines=@($text -split '\r?\n');$records=[Collections.Generic.List[object]]::new();$timezone=0;$original=0
+ foreach($line in $lines){
+  if($line -cmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}   Log opened\. \(Time zone: UTC\+00:00\)$'){$timezone++}
+  if($line -cmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}   Original Uninstall EXE: (.+)$'){
+   Assert-Fixture ($matches[1].Equals($context.UninstallerPath,[StringComparison]::OrdinalIgnoreCase)) 'Legacy log uninstaller target differs';$original++
+  }
+  if($line -cmatch '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})   (Running Exec filename|Running Exec parameters|Process exit code): (.+)$'){
+   $time=[DateTimeOffset]::ParseExact($matches[1]+' +00:00','yyyy-MM-dd HH:mm:ss.fff zzz',[Globalization.CultureInfo]::InvariantCulture)
+   $records.Add(@{Time=$time;Kind=$matches[2];Value=$matches[3]})
+  }
+ }
+ Assert-Fixture ($timezone -eq 1 -and $original -eq 1 -and $records.Count -eq 3) 'Legacy Exec log is missing, ambiguous or non-UTC'
+ Assert-Fixture ($records[0].Kind -ceq 'Running Exec filename' -and $records[0].Value.Equals($context.AppPath,[StringComparison]::OrdinalIgnoreCase) -and $records[1].Kind -ceq 'Running Exec parameters' -and $records[1].Value -ceq '--uninstall-user-integration' -and $records[2].Kind -ceq 'Process exit code' -and $records[2].Value -ceq '0') 'Legacy Exec target/argv/exit/order differs'
+ Assert-Fixture ($records[0].Time -ge $start -and $records[1].Time -ge $records[0].Time -and $records[2].Time -ge $records[1].Time -and $records[2].Time -le $end) 'Legacy Exec outside actual uninstall window'
+ return @{Started=$records[0].Time;Finished=$records[2].Time;UninstallerStarted=$start;UninstallerFinished=$end}
+}
+function Assert-LegacyLaunchRecords([string]$diagnosticText,[string]$legacyText,[string]$relative,[string]$dataRoot,$window){
+ $d=Convert-ExactLegacyJson $diagnosticText @('id','time','operation','version','type','code','guidance','details','readRetryAllowed','logPath','storageWarning','category','severity','processId','display')
+ $lines=@($legacyText -split '\r?\n'|Where-Object {$_ -ne ''})
+ Assert-Fixture ($lines.Count -eq 1) 'Legacy operation record count differs'
+ $l=Convert-ExactLegacyJson $lines[0] @('time','action','details')
+ Assert-Fixture ($d.details -is [string]) 'Legacy diagnostic details type differs'
+ $details=Convert-ExactLegacyJson $d.details @('pid','Elevated','version')
+ $compatDetails=Convert-ExactLegacyJson ($l.details|ConvertTo-Json -Compress) @('pid','Elevated','version')
+ foreach($value in @($details,$compatDetails)){
+  Assert-Fixture (($value.pid -is [int] -or $value.pid -is [long]) -and $value.pid -gt 0 -and $value.pid -le [int]::MaxValue -and $value.Elevated -is [bool] -and $value.Elevated -eq $true -and $value.version -ceq '1.6.7') 'Legacy launch detail PID/token/version differs'
+ }
+ Assert-Fixture (($d.processId -is [int] -or $d.processId -is [long]) -and $d.processId -eq $details.pid -and $details.pid -eq $compatDetails.pid -and $d.version -ceq '1.6.7' -and $d.operation -ceq 'launch-started' -and $l.action -ceq 'launch-started') 'Legacy paired operation/version/PID mismatch'
+ Assert-Fixture ($d.category -ceq '应用' -and $d.severity -ceq '信息' -and $d.readRetryAllowed -is [bool] -and -not $d.readRetryAllowed) 'Legacy category/severity/retry differs'
+ foreach($key in @('type','code','guidance','storageWarning')){Assert-Fixture ($d.$key -is [string] -and $d.$key -ceq '') 'Legacy diagnostic unexpectedly contains error/warning'}
+ $dt=Get-LegacyTimestamp $d.time;$lt=Get-LegacyTimestamp $l.time
+ Assert-Fixture ($dt -ge $window.Started -and $lt -ge $dt -and $lt -le $window.Finished) 'Legacy paired launch time outside actual Exec'
+ Assert-Fixture ($d.id -is [string] -and $d.id -cmatch '^[a-f0-9]{12}$') 'Legacy diagnostic ID differs'
+ $expected='diagnostics/'+$dt.UtcDateTime.ToString('yyyyMMdd-HHmmss',[Globalization.CultureInfo]::InvariantCulture)+'-'+$d.id+'.json'
+ Assert-Fixture ($relative -ceq $expected -and $d.logPath -is [string] -and $d.logPath.Equals((Join-Path $dataRoot $expected.Replace('/','\')),[StringComparison]::OrdinalIgnoreCase)) 'Legacy diagnostic path/time/ID mismatch'
+ $display=$dt.UtcDateTime.ToString('MM-dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture)+' · 信息 · 应用 · launch-started · '+$d.id
+ Assert-Fixture ($d.display -ceq $display) 'Legacy diagnostic display differs'
+ return @{Operation='launch-started';Version='1.6.7';PairedPIDConsistent=$true;PositivePID=$true;ExactRecordCounts=$true;WithinExecWindow=$true;DiagnosticIDPathMatched=$true;OSChildTrackingClaimed=$false;RawContentEmitted=$false}
+}
+function Read-StableLegacyText([string]$path,$entry){
+ No-Reparse $path;$item=Get-Item -LiteralPath $path -Force
+ Assert-Fixture (-not $item.PSIsContainer -and $item.Length -eq $entry.Bytes -and $item.Length -le 8192) 'Legacy text file byte budget differs'
+ $bytes=[IO.File]::ReadAllBytes($path);$algorithm=[Security.Cryptography.SHA256]::Create()
+ try{$hash=([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()}finally{$algorithm.Dispose()}
+ $after=Get-Item -LiteralPath $path -Force
+ Assert-Fixture ($hash -ceq $entry.SHA256 -and $after.Length -eq $entry.Bytes -and $after.LastWriteTimeUtc.Ticks -eq $entry.WriteTicks -and $after.CreationTimeUtc.Ticks -eq $entry.CreationTicks -and [long]$after.Attributes -eq $entry.Attributes) 'Legacy text changed after stable snapshot'
+ return [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+}
+function Test-LegacyCleanupData($scenario,$before,$after,$context,[string]$logText){
+ $window=Get-LegacyExecWindow $logText $context
+ $left=Get-DataEvidenceMap $before;$right=Get-DataEvidenceMap $after;$delta=Get-DataEvidenceDelta $before $after
+ Assert-Fixture ($before.Stable -eq $true -and $after.Stable -eq $true -and $delta.Removed.Count -eq 0 -and $delta.ContentChanged.Count -eq 0 -and $delta.TypeChanged.Count -eq 0 -and $delta.AttributesChanged.Count -eq 0 -and -not $delta.RootExistenceChanged) 'Legacy cleanup changed original data'
+ foreach($id in $left.Keys){
+  $old=$left[$id];$new=$right[$id]
+  if(-not $old.Exists){continue}
+  Assert-Fixture ($old.CreationTicks -eq $new.CreationTicks) 'Legacy cleanup changed original creation time'
+  if($old.Type -ceq 'File' -or $id -cne 'data-root'){Assert-Fixture ($old.WriteTicks -eq $new.WriteTicks) 'Legacy cleanup changed original write time'}
+ }
+ if($delta.Identical){
+  Assert-Fixture ($before.Root.WriteTicks -eq $after.Root.WriteTicks) 'Legacy unchanged tree root time differs'
+  return @{DataTreeIdentical=$true;DataPreserved=$true;LegacyLaunchDiagnosticsVerified=$false;AdditionalDiagnostics=0;OSChildTrackingClaimed=$false}
+ }
+ Assert-Fixture ($delta.Added.Count -eq 4) 'Legacy cleanup must only add two directories and two files'
+ Assert-Fixture ($after.Root.WriteTicks -ge $window.UninstallerStarted.UtcDateTime.Ticks -and $after.Root.WriteTicks -le $window.UninstallerFinished.UtcDateTime.Ticks) 'Legacy root write time outside uninstall window'
+ $directoryIds=@{(Get-EvidenceId 'diagnostics')='diagnostics';(Get-EvidenceId 'legacy-operations')='legacy-operations'}
+ foreach($id in $directoryIds.Keys){
+  Assert-Fixture (-not $left.ContainsKey($id) -and $right.ContainsKey($id) -and $right[$id].Type -ceq 'Directory') 'Legacy new canonical directory missing or pre-existing'
+ }
+ $files=@($delta.Added|Where-Object {$_.After.Type -ceq 'File'})
+ $diagnostic=@($files|Where-Object {$_.After.Role -ceq 'DiagnosticJson'});$compat=@($files|Where-Object {$_.PathId -ceq (Get-EvidenceId 'legacy-operations/operations.jsonl')})
+ Assert-Fixture ($files.Count -eq 2 -and $diagnostic.Count -eq 1 -and $compat.Count -eq 1 -and $compat[0].After.Role -ceq 'LegacyOperations') 'Legacy added file paths/types/counts differ'
+ foreach($row in $delta.Added){
+  $entry=$row.After
+  Assert-Fixture (([long]$entry.Attributes-band [long][IO.FileAttributes]::ReparsePoint) -eq 0 -and $entry.CreationTicks -ge $window.UninstallerStarted.UtcDateTime.Ticks -and $entry.WriteTicks -ge $entry.CreationTicks -and $entry.WriteTicks -le $window.UninstallerFinished.UtcDateTime.Ticks) 'Legacy added entry attributes/time differs'
+ }
+ $folder=Assert-Under $scenario.Data (Join-Path $scenario.Data 'diagnostics');$paths=@(Get-ChildItem -LiteralPath $folder -File -Force)
+ Assert-Fixture ($paths.Count -eq 1 -and (Get-EvidenceId ('diagnostics/'+$paths[0].Name).ToLowerInvariant()) -ceq $diagnostic[0].PathId) 'Legacy diagnostic physical path differs'
+ $diagText=Read-StableLegacyText $paths[0].FullName $diagnostic[0].After
+ $compatText=Read-StableLegacyText (Assert-Under $scenario.Data (Join-Path $scenario.Data 'legacy-operations/operations.jsonl')) $compat[0].After
+ $record=Assert-LegacyLaunchRecords $diagText $compatText ('diagnostics/'+$paths[0].Name) $scenario.Data $window
+ return @{DataTreeIdentical=$false;DataPreserved=$true;LegacyLaunchDiagnosticsVerified=$true;AdditionalDiagnostics=2;AddedDirectories=2;Diagnostics=$record;OriginalFileBytesHashesAndTimesUnchanged=$true;OSChildTrackingClaimed=$false;EvidenceScope='synthetic official-source/hash + Inno Exec sequence + paired log PID/time cross-evidence only'}
+}
+function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore,$expectedPhase=$null,$legacyBaseline=$null){
  $r=Registration $mode
  Assert-Fixture ($null -ne $r) 'No owned guest install to uninstall'
  $uninstaller=$r.Uninstall.Trim('"')
  Assert-Fixture ([IO.Path]::GetFullPath($uninstaller).Equals((Join-Path $scenario.App 'unins000.exe'),[StringComparison]::OrdinalIgnoreCase)) 'Uninstall executable not owned by scenario'
+ $legacyContext=$null
+ if($null -ne $legacyBaseline){
+  Assert-Fixture ($label -cin @('10c-rollback-uninstall','11d-manual-uninstall') -and $mode -ceq 'CURRENTUSER' -and $null -ne $expectedPhase -and $script:Expected.previous.sourceCommit -ceq '429abb37463c13ea8292d45be0bcc3d89cc2f674') 'Legacy policy is restricted to restored official167 cleanup'
+  $null=Verify-Installed $scenario $mode '1.6.7' $script:Expected.previous.sourceCommit
+  Assert-Fixture ((Same-Tree $legacyBaseline.App (Get-Tree $scenario.App)) -and (Same-Tree $dataBefore (Get-Tree $scenario.Data))) 'Legacy cleanup entry differs from fully restored baseline'
+  Assert-Fixture ((Same-Registration $legacyBaseline.Registration.Current (Get-RegistrationSnapshot CURRENTUSER)) -and (Same-Registration $legacyBaseline.Registration.Machine (Get-RegistrationSnapshot ALLUSERS))) 'Legacy cleanup original registration changed'
+  $pointer=Join-Path $scenario.App ('user-data-'+$script:GuestSid+'.path')
+  Assert-Fixture ((Get-FileHash -LiteralPath $pointer).Hash -ceq $legacyBaseline.PointerHash -and [IO.File]::ReadAllText($pointer) -ceq $scenario.Data) 'Legacy cleanup original pointer changed'
+  $app=Join-Path $scenario.App 'TunHotspot.exe';$appHash=(Get-FileHash -LiteralPath $app).Hash.ToLowerInvariant();$uninstallerHash=(Get-FileHash -LiteralPath $uninstaller).Hash.ToLowerInvariant()
+  $trusted=@($script:TrustedInventories['1.6.7'].Entries|Where-Object Path -CEQ 'TunHotspot.exe');$originalUninstaller=@($legacyBaseline.App|Where-Object Path -CEQ 'unins000.exe')
+  Assert-Fixture ($trusted.Count -eq 1 -and $trusted[0].SHA256 -ceq $appHash -and $originalUninstaller.Count -eq 1 -and $originalUninstaller[0].Hash -ceq $uninstallerHash) 'Legacy executable hashes differ from official/restored inventory'
+  $legacyContext=@{TrustedOfficial167=$true;Source=$script:Expected.previous.sourceCommit;Version='1.6.7';AppPath=$app;AppSHA256=$appHash;UninstallerPath=$uninstaller;UninstallerSHA256=$uninstallerHash}
+ }
  $log=Join-Path $script:Output ($label+'.uninstall.log')
  $beforeEvidence=Save-DataEvidenceComparison $scenario ($label+'-before-uninstall')
  if($null -ne $expectedPhase){Assert-DataPhaseUnchanged $expectedPhase $beforeEvidence ($label+'-entry') -FileTimes}
- $run=$null;$runFailure=$null;$evidenceFailure=$null
+ $run=$null;$runFailure=$null;$evidenceFailure=$null;$finished=$null
  try{$run=Run-Owned $uninstaller @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG='+$log)) $label}
  catch{$runFailure=$_}
  finally{
+  $finished=[DateTimeOffset]::UtcNow.ToString('o')
   try{
    $afterEvidence=Save-DataEvidenceComparison $scenario ($label+'-after-uninstall')
    Save-Result ($label+'.uninstall-delta.json') (Get-DataEvidenceDelta $beforeEvidence $afterEvidence)
@@ -675,12 +798,30 @@ function Uninstall-Scenario($scenario,[string]$mode,[string]$label,$dataBefore,$
  }
  if($runFailure){throw $runFailure}
  if($evidenceFailure){throw $evidenceFailure}
- Assert-DataPhaseUnchanged $beforeEvidence $afterEvidence ($label+'-uninstall') -FileTimes
- Assert-Fixture ($run.ExitCode -eq 0) 'Guest uninstall failed'
+ Assert-Fixture ($run.ExitCode -eq 0 -and $run.WaitState -ceq 'Exited') 'Guest uninstall failed or process is not terminal'
  Assert-Fixture (-not(Registration $mode) -and -not(Test-Path -LiteralPath (Join-Path $scenario.App 'TunHotspot.exe'))) 'Guest install/registration remains'
  $checked=Assert-ManagedFilesAbsent $scenario.App $script:ScenarioInventory[$scenario.App]
- Assert-Fixture (Same-Tree $dataBefore (Get-Tree $scenario.Data)) 'Uninstall changed synthetic user data'
- return @{ExitCode=$run.ExitCode;DataPreserved=$true;RegistrationRemoved=$true;TrustedManagedPathsAbsent=$checked;UnknownLeftoversDeleted=$false}
+ $dataResult=@{DataTreeIdentical=$true;DataPreserved=$true;LegacyLaunchDiagnosticsVerified=$false;AdditionalDiagnostics=0}
+ if($legacyContext){
+  $legacyContext.Started=$run.Started;$legacyContext.Finished=$finished;$legacyContext.UninstallerExitCode=$run.ExitCode
+  try{
+   $dataResult=Test-LegacyCleanupData $scenario $beforeEvidence $afterEvidence $legacyContext ([IO.File]::ReadAllText($log))
+   $finalEvidence=Get-StableDataEvidence $scenario
+   Assert-DataPhaseUnchanged $afterEvidence $finalEvidence ($label+'-verification-stability') -FileTimes
+   Assert-Fixture (($afterEvidence.Root|ConvertTo-Json -Compress) -ceq ($finalEvidence.Root|ConvertTo-Json -Compress)) 'Legacy data root changed during final verification'
+   $dataResult.OfficialSource=$legacyContext.Source;$dataResult.OfficialVersion=$legacyContext.Version
+   $dataResult.ApplicationSHA256=$legacyContext.AppSHA256;$dataResult.RestoredUninstallerSHA256=$legacyContext.UninstallerSHA256
+   $dataResult.UninstallLogSHA256=(Get-FileHash -LiteralPath $log).Hash.ToLowerInvariant();$dataResult.ExecSequenceVerified=$true
+   Save-Result ($label+'.legacy-diagnostics-verification.json') $dataResult
+  }catch{
+   Save-Result ($label+'.legacy-diagnostics-verification.json') @{DataPreserved=$false;LegacyLaunchDiagnosticsVerified=$false;ValidationFailed=$true;Reason='LEGACY_CROSS_EVIDENCE_REJECTED';ExceptionType=$_.Exception.GetType().FullName;RawContentEmitted=$false}
+   throw 'Official167 legacy cleanup cross-evidence rejected; original data delta retained'
+  }
+ }else{
+  Assert-DataPhaseUnchanged $beforeEvidence $afterEvidence ($label+'-uninstall') -FileTimes
+  Assert-Fixture (Same-Tree $dataBefore (Get-Tree $scenario.Data)) 'Uninstall changed synthetic user data'
+ }
+ return @{ExitCode=$run.ExitCode;DataTreeIdentical=$dataResult.DataTreeIdentical;DataPreserved=$dataResult.DataPreserved;LegacyLaunchDiagnosticsVerified=$dataResult.LegacyLaunchDiagnosticsVerified;LegacyDiagnostics=$dataResult;RegistrationRemoved=$true;TrustedManagedPathsAbsent=$checked;UnknownLeftoversDeleted=$false}
 }
 function Find-Operation($scenario,[string]$log,[string]$expectedPhase){
  $text=[IO.File]::ReadAllText($log)

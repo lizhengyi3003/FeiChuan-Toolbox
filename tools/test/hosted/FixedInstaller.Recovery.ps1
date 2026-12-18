@@ -45,8 +45,8 @@ Invoke-Case '10-commit-failure-auto-rollback' {
  Save-Result '10-automatic-rollback-readback.json' @{App=Get-Tree $scenario.App;Data=Get-Tree $scenario.Data;Registration=@{Current=Get-RegistrationSnapshot CURRENTUSER;Machine=Get-RegistrationSnapshot ALLUSERS};Operation=$operation.Path;GateAbsent=$true;NeverParentAbsent=$true;Steps=$steps}
  $restoredData=Save-DataEvidenceComparison $scenario '10-restored-before-old-cleanup'
  Assert-DataPhaseUnchanged $script:SeedEvidence[$scenario.Name] $restoredData '10-recovery-to-seed'
- Save-Result '10-restoration-assertions.json' @{OriginalFilesRestored=$true;FullRegistrationRestored=$true;OriginalDataRestored=$true;PointerRestored=$true;OfficialVersion='1.6.7';OfficialSource=$script:Expected.previous.sourceCommit;CleanupNotPartOfRecoveryVerdict=$true;OldCleanupStrict=$true;DiagnosticExceptionsAllowed=$false}
- $cleanup=Uninstall-Scenario $scenario CURRENTUSER '10c-rollback-uninstall' $data $restoredData
+ Save-Result '10-restoration-assertions.json' @{OriginalFilesRestored=$true;FullRegistrationRestored=$true;OriginalDataRestored=$true;PointerRestored=$true;OfficialVersion='1.6.7';OfficialSource=$script:Expected.previous.sourceCommit;CleanupNotPartOfRecoveryVerdict=$true;OldCleanupStrict=$true;DiagnosticExceptionsAllowed=$true;DiagnosticExceptionScope='exact official167 paired launch only; independently verified after uninstall'}
+ $cleanup=Uninstall-Scenario $scenario CURRENTUSER '10c-rollback-uninstall' $data $restoredData @{App=$before;Registration=$registration;PointerHash=$pointerHash}
  return @{CommitFailureExitCode=$r.ExitCode;Method='missing direct data parent at Commit, after full payload verification';HashFailureInjected=$false;Before=$old;After=$restored;OriginalFilesRestored=$true;FullRegistrationRestored=$true;GateCleared=$true;RequestedParentRemainedAbsent=$true;BackupFilesVerified=$operation.BackupFilesVerified;EmbeddedCoordinatorSHA256=$operation.CoordinatorSHA256;DataPreserved=$true;Cleanup=$cleanup}
 }
 Invoke-Case '11-packaged-recover-positive' {
@@ -78,8 +78,8 @@ Invoke-Case '11-packaged-recover-positive' {
  Assert-Fixture ((Get-FileHash -LiteralPath $originalPointer).Hash -ceq $originalPointerHash -and [IO.File]::ReadAllText($originalPointer) -ceq $scenario.Data) 'Manual recovery did not restore original pointer'
  $restoredData=Save-DataEvidenceComparison $scenario '11-restored-before-old-cleanup'
  Assert-DataPhaseUnchanged $script:SeedEvidence[$scenario.Name] $restoredData '11-recovery-to-seed'
- Save-Result '11-restoration-assertions.json' @{OriginalFilesRestored=$true;FullRegistrationRestored=$true;OriginalDataRestored=$true;PointerRestored=$true;OfficialVersion='1.6.7';OfficialSource=$script:Expected.previous.sourceCommit;RecoveryPhase='RolledBack';CleanupNotPartOfRecoveryVerdict=$true;OldCleanupStrict=$true;DiagnosticExceptionsAllowed=$false}
- $cleanup=Uninstall-Scenario $scenario CURRENTUSER '11d-manual-uninstall' $data $restoredData
+ Save-Result '11-restoration-assertions.json' @{OriginalFilesRestored=$true;FullRegistrationRestored=$true;OriginalDataRestored=$true;PointerRestored=$true;OfficialVersion='1.6.7';OfficialSource=$script:Expected.previous.sourceCommit;RecoveryPhase='RolledBack';CleanupNotPartOfRecoveryVerdict=$true;OldCleanupStrict=$true;DiagnosticExceptionsAllowed=$true;DiagnosticExceptionScope='exact official167 paired launch only; independently verified after uninstall'}
+ $cleanup=Uninstall-Scenario $scenario CURRENTUSER '11d-manual-uninstall' $data $restoredData @{App=$before;Registration=$originalRegistration;PointerHash=$originalPointerHash}
  return @{Restored=$restored;OriginalFilesRestored=$true;DataPreserved=$true;RecoverySource='byte-identical copy of new installer-generated Recover.ps1';RestoreCmd='inspected exact entry; interactive pause wrapper not executed';CoordinatorSHA256=$operation.CoordinatorSHA256;BackupFilesVerified=$operation.BackupFilesVerified;Cleanup=$cleanup}
 }
 Invoke-Case '12-packaged-recover-conflict-refused' {
