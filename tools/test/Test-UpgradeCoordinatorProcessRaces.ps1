@@ -1,0 +1,187 @@
+﻿param()
+$ErrorActionPreference='Stop'
+$coordinator=Join-Path $PSScriptRoot '..\..\installer\scripts\Upgrade-Coordinator.ps1'
+$tokens=$null;$parseErrors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($coordinator,[ref]$tokens,[ref]$parseErrors)
+if($parseErrors.Count){throw ('Coordinator parse error: '+$parseErrors[0].Message)}
+$names=@('Open-OwnedProcess','Process-CheckException','Process-CheckMessage','Signal-OwnedExit','Owned-Processes','Close-Owned')
+$definitions=@(foreach($name in $names){
+ $matches=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true))
+ if($matches.Count -ne 1){throw ('Expected one production function: '+$name)}
+ $matches[0].Extent.Text
+}) -join [Environment]::NewLine
+# Compile only memory fixtures. Never load the coordinator's action/identity/file-writing body.
+if(-not ('UpgradeRaceFixtureProcess' -as [type])){
+ Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+public sealed class UpgradeRaceFixtureModule { public string FileName; }
+public sealed class UpgradeRaceFixtureProcess : IDisposable {
+ public int Id; public bool Gone; public int HandleError; public bool IdentityError; public bool ProbeError;
+ public int DisposeCount; public int KillCount; public int WaitCount; public int WindowCount;
+ public DateTime Started; public string FileName; public bool ExitOnWait = true;
+ public IntPtr Handle { get { if(HandleError != 0) { Gone=true; if(HandleError == -1) throw new InvalidOperationException("Synthetic exited before handle"); throw new Win32Exception(HandleError); } return new IntPtr(1); } }
+ public bool HasExited { get { if(ProbeError) throw new InvalidOperationException("Synthetic unverifiable exit"); return Gone; } }
+ public UpgradeRaceFixtureModule MainModule { get { if(IdentityError) { Gone=true; throw new InvalidOperationException("Synthetic exited during identity read"); } return new UpgradeRaceFixtureModule { FileName=FileName }; } }
+ public DateTime StartTime { get { return Started; } }
+ public bool WaitForExit(int timeout) { WaitCount++; if(ExitOnWait) Gone=true; return Gone; }
+ public bool CloseMainWindow() { WindowCount++; return true; }
+ public void Kill() { KillCount++; Gone=true; }
+ public void Dispose() { DisposeCount++; }
+}
+public static class ToolboxUpgradeNative {
+ public static int UiRequests;
+ public static string[] Args(string command) { return command.Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries); }
+ public static void RequestUiExit(int pid) { UiRequests++; }
+}
+'@
+}
+$module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')) -ArgumentList $definitions -ScriptBlock {
+ param($definitions)
+ . ([scriptblock]::Create($definitions))
+ function Assert($condition,[string]$message){if(-not $condition){throw $message}}
+ function New-CimFailure([Microsoft.Management.Infrastructure.NativeErrorCode]$code){
+  # Public constructors cannot set NativeErrorCode. This fixture creates the real exception
+  # type and sets only its error-code backing field; no CIM session/provider is contacted.
+  $error=[Microsoft.Management.Infrastructure.CimException]::new('Synthetic CIM failure')
+  $field=[Microsoft.Management.Infrastructure.CimException].GetField('<NativeErrorCode>k__BackingField',[Reflection.BindingFlags]'NonPublic,Instance')
+  if(-not $field){throw 'CIM exception fixture is unsupported on this runtime.'}
+  $field.SetValue($error,$code)
+  Assert ($error.NativeErrorCode -eq $code) 'Synthetic CIM error did not retain its native code.'
+  return $error
+ }
+ function Reset-Case([string]$caseName){
+  $script:caseName=$caseName;$script:scan=0;$script:openCalls=0;$script:ownerCalls=0;$script:signals=0;$script:sleeps=0
+  $script:created=[Collections.Generic.List[object]]::new()
+  $script:steps=[Collections.Generic.List[string]]::new()
+  $script:lastFailure=''
+  $script:Target='C:\Synthetic-Upgrade-Process-Races\TunHotspot'
+  $script:sid='S-1-5-21-100-100-100-1001';$script:Action='Prepare';$script:Operation='';$script:state=$null
+  $script:AllowExit=$true
+  $script:epoch=[datetime]::SpecifyKind([datetime]'2026-01-01T00:00:00',[DateTimeKind]::Utc)
+  [ToolboxUpgradeNative]::UiRequests=0
+ }
+ function New-Snapshot([int]$id=2100000001){
+  [pscustomobject]@{Name='TunHotspot.exe';ProcessId=$id;ExecutablePath=(Join-Path $script:Target 'TunHotspot.exe');CreationDate=$script:epoch;CommandLine='synthetic.exe'}
+ }
+ function Get-CimInstance([string]$ClassName,[string]$Filter){
+  Assert ($ClassName -eq 'Win32_Process') 'Unexpected CIM class.'
+  Assert ($Filter -eq "Name='TunHotspot.exe' OR Name='TunHotspot.Engine.exe'") 'Unexpected process scope.'
+  $script:scan++
+  if($script:caseName -eq 'enumeration-denied'){throw (New-CimFailure ([Microsoft.Management.Infrastructure.NativeErrorCode]::AccessDenied))}
+  if($script:caseName -in @('empty','close-empty')){return}
+  if($script:caseName -in @('open-exit','handle-exit','handle-invalid87','identity-exit','owner-gone','batch-race') -and $script:scan -gt 1){return}
+  if($script:caseName -eq 'poll-budget' -and $script:scan % 2 -eq 1){return}
+  $snapshot=New-Snapshot
+  if($script:caseName -eq 'other-install'){$snapshot.ExecutablePath='C:\Other-Synthetic-Install\TunHotspot.exe'}
+  if($script:caseName -eq 'unknown-path'){$snapshot.ExecutablePath=$null}
+  if($script:caseName -eq 'unsupported-worker'){
+   $snapshot.Name='TunHotspot.Engine.exe';$snapshot.ExecutablePath=Join-Path $script:Target 'Engine\TunHotspot.Engine.exe'
+   $snapshot.CommandLine='synthetic.exe --remove-component'
+  }
+  if($script:caseName -eq 'allowed-mcp'){
+   $snapshot.Name='TunHotspot.Engine.exe';$snapshot.ExecutablePath=Join-Path $script:Target 'Engine\TunHotspot.Engine.exe'
+   $snapshot.CommandLine='synthetic.exe --mcp'
+  }
+  if($script:caseName -eq 'allowed-hotspot'){
+   $snapshot.Name='TunHotspot.Engine.exe';$snapshot.ExecutablePath=Join-Path $script:Target 'Engine\TunHotspot.Engine.exe'
+   $snapshot.CommandLine='synthetic.exe --hotspot-worker 123 456'
+  }
+  $snapshot
+  if($script:caseName -in @('batch-race','batch-denied')){New-Snapshot 2100000002}
+ }
+ function Open-OwnedProcess([int]$ProcessId){
+  $script:openCalls++
+  if($script:caseName -in @('open-exit','scan-budget')){return $null}
+  $p=[UpgradeRaceFixtureProcess]::new()
+  $p.Id=$ProcessId;$p.FileName=Join-Path $script:Target 'TunHotspot.exe';$p.Started=$script:epoch
+  if($script:caseName -in @('allowed-mcp','allowed-hotspot','unsupported-worker')){$p.FileName=Join-Path $script:Target 'Engine\TunHotspot.Engine.exe'}
+  if($script:caseName -eq 'handle-exit'){$p.HandleError=-1}
+  if($script:caseName -eq 'handle-invalid87'){$p.HandleError=87}
+  if($script:caseName -eq 'handle-denied'){$p.HandleError=5}
+  if($script:caseName -eq 'identity-exit'){$p.IdentityError=$true}
+  if($script:caseName -eq 'pid-reuse'){$p.Started=$p.Started.AddSeconds(1)}
+  if($script:caseName -eq 'changed-path'){$p.FileName='C:\Different-Synthetic-Identity\TunHotspot.exe'}
+  $script:created.Add($p)
+  return $p
+ }
+ function Invoke-CimMethod($InputObject,[string]$MethodName){
+  Assert ($MethodName -eq 'GetOwnerSid') 'Unexpected CIM method.'
+  $script:ownerCalls++
+  $p=$script:created[$script:created.Count-1]
+  if($script:caseName -eq 'owner-probe-error'){$p.ProbeError=$true}
+  if($script:caseName -in @('owner-gone','owner-denied-gone') -or
+     ($script:caseName -eq 'batch-race' -and $InputObject.ProcessId -eq 2100000002)){$p.Gone=$true}
+  if($script:caseName -in @('owner-gone','owner-live','owner-probe-error') -or
+     ($script:caseName -eq 'batch-race' -and $InputObject.ProcessId -eq 2100000002)){
+   throw (New-CimFailure ([Microsoft.Management.Infrastructure.NativeErrorCode]::NotFound))
+  }
+  if($script:caseName -in @('owner-denied','owner-denied-gone') -or
+     ($script:caseName -eq 'batch-denied' -and $InputObject.ProcessId -eq 2100000002)){
+   throw (New-CimFailure ([Microsoft.Management.Infrastructure.NativeErrorCode]::AccessDenied))
+  }
+  if($script:caseName -eq 'other-owner'){return [pscustomobject]@{ReturnValue=0;Sid='S-1-5-21-200-200-200-1001'}}
+  if($script:caseName -eq 'empty-owner'){return [pscustomobject]@{ReturnValue=0;Sid=''}}
+  if($script:caseName -eq 'owner-status'){return [pscustomobject]@{ReturnValue=2;Sid=$script:sid}}
+  return [pscustomobject]@{ReturnValue=0;Sid=$script:sid}
+ }
+ function Signal-OwnedExit([int]$processId,[long]$started){$script:signals++;return $false}
+ function Start-Sleep([int]$Milliseconds){$script:sleeps++}
+ function Log-Step([string]$step,[string]$detail){$script:steps.Add($step)}
+ function Reject([scriptblock]$testAction,[string]$pattern){
+  $rejected=$false
+  try{& $testAction | Out-Null}catch{
+   $script:lastFailure=$_.Exception.Message
+   Assert ($script:lastFailure -match $pattern) ('Unexpected failure: '+$script:lastFailure)
+   $rejected=$true
+  }
+  Assert $rejected 'Unsafe or unstable identity was accepted.'
+ }
+ function Verify-Case([string]$caseName){
+  Reset-Case $caseName
+  switch($caseName){
+   'empty' {Assert (@(Owned-Processes).Count -eq 0) 'Empty snapshot returned a process.';Assert ($script:scan -eq 1) 'Unexpected empty scans.'}
+   'close-empty' {Close-Owned;Assert ($script:scan -eq 2 -and $script:sleeps -eq 1) 'Stable absence needs two checks.'}
+   'valid-ui' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq '界面') 'UI identity not retained.';Assert ($script:ownerCalls -eq 1) 'UI owner was not checked.';foreach($entry in $entries){$entry.Process.Dispose()}}
+   'allowed-mcp' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq 'Codex 分析桥接') 'MCP role changed.';foreach($entry in $entries){$entry.Process.Dispose()}}
+   'allowed-hotspot' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq '热点状态工作进程') 'Hotspot role changed.';foreach($entry in $entries){$entry.Process.Dispose()}}
+   'other-install' {Assert (@(Owned-Processes).Count -eq 0) 'A different known install was selected.';Assert ($script:openCalls -eq 0) 'A different install handle was opened.'}
+   {$_ -in @('open-exit','handle-exit','handle-invalid87','identity-exit','owner-gone','batch-race')} {
+    Assert (@(Owned-Processes).Count -eq 0) 'Stale snapshot escaped.'
+    Assert ($script:scan -eq 2) 'Confirmed exit did not trigger exactly one fresh scan.'
+    Assert ($script:signals -eq 0) 'Partial stale batch was signalled.'
+   }
+   'owner-live' {Reject {Owned-Processes} 'step|步骤=owner';Assert ($script:lastFailure -match 'WBEM=0x80041002') 'WBEM code was lost.'}
+   {$_ -in @('owner-denied','owner-denied-gone')} {Reject {Owned-Processes} 'WBEM=0x80041003';Assert ($script:scan -eq 1) 'AccessDenied was retried or ignored.'}
+   'handle-denied' {Reject {Owned-Processes} 'Win32=5';Assert ($script:scan -eq 1) 'Handle AccessDenied was retried.'}
+   'enumeration-denied' {Reject {Owned-Processes} '步骤=enumerate';Assert ($script:scan -eq 1) 'Enumeration denial was retried.'}
+   'owner-probe-error' {Reject {Owned-Processes} 'unverifiable exit';Assert ($script:lastFailure -match 'WBEM=0x80041002') 'Original owner error was lost when exit verification failed.';Assert ($script:scan -eq 1) 'Unverifiable exit was ignored.'}
+   'other-owner' {Reject {Owned-Processes} '其他账户'}
+   'empty-owner' {Reject {Owned-Processes} '未返回所有者 SID';Assert ($script:lastFailure -notmatch 'ReturnValue=') 'Empty SID was conflated with a failed native return code.'}
+   'owner-status' {Reject {Owned-Processes} 'ReturnValue=2';Assert ($script:scan -eq 1) 'A nonzero owner return code was ignored or retried.';Assert ($script:lastFailure -notmatch '未返回所有者 SID') 'Native return status was conflated with an empty SID.'}
+   'unknown-path' {Reject {Owned-Processes} '路径不可核对'}
+   'changed-path' {Reject {Owned-Processes} '路径或启动时间';Assert ($script:ownerCalls -eq 0) 'Changed identity continued to owner use.'}
+   'pid-reuse' {Reject {Owned-Processes} '可能复用 PID';Assert ($script:ownerCalls -eq 0) 'PID reuse retained a stale owner.'}
+   'unsupported-worker' {Reject {Owned-Processes} '其他任务'}
+   'batch-denied' {Reject {Owned-Processes} 'WBEM=0x80041003';Assert ($script:created.Count -eq 2) 'Batch fixture did not acquire both handles.'}
+   'scan-budget' {Reject {Owned-Processes} '3 次';Assert ($script:scan -eq 3) 'Snapshot retry budget changed.'}
+   'restart-budget' {Reject {Close-Owned} '反复被重新拉起';Assert ($script:scan -eq 4 -and $script:signals -eq 3) 'Restart/close budget was not finite.'}
+   'poll-budget' {Reject {Close-Owned} '无法稳定解除';Assert ($script:scan -eq 16 -and $script:signals -eq 0) 'Empty/nonempty polling budget changed.'}
+   default {throw ('Unknown fixture: '+$caseName)}
+  }
+  if($script:lastFailure -match '安装进程检查失败'){Assert ($script:lastFailure -match '尚未备份或替换程序') 'Prepare failure lost its pre-backup boundary.'}
+  foreach($p in $script:created){Assert ($p.DisposeCount -gt 0) ('Leaked fixture handle in '+$caseName);Assert ($p.KillCount -eq 0) 'Fixture unexpectedly used the force-exit branch.'}
+  return [pscustomobject]@{Name=$caseName;Success=$true;Scans=$script:scan;OwnerQueries=$script:ownerCalls;FixtureHandles=$script:created.Count;ExitSignals=$script:signals;Failure=$script:lastFailure}
+ }
+ Export-ModuleMember -Function Verify-Case
+}
+$results=[Collections.Generic.List[object]]::new()
+$cases=@('empty','close-empty','valid-ui','allowed-mcp','allowed-hotspot','other-install',
+ 'open-exit','handle-exit','handle-invalid87','identity-exit','owner-gone','batch-race',
+ 'owner-live','owner-denied','owner-denied-gone','handle-denied','enumeration-denied','owner-probe-error',
+ 'other-owner','empty-owner','owner-status','unknown-path','changed-path','pid-reuse','unsupported-worker','batch-denied',
+ 'scan-budget','restart-budget','poll-budget')
+try{
+ foreach($caseName in $cases){$result=& $module {param($caseName) Verify-Case $caseName} $caseName;$results.Add($result)}
+}finally{Remove-Module -ModuleInfo $module -Force -ErrorAction SilentlyContinue}
+[pscustomobject]@{Success=$true;Checks=$results.Count;PowerShell=$PSVersionTable.PSVersion.ToString();CoordinatorSHA256=(Get-FileHash -LiteralPath $coordinator -Algorithm SHA256).Hash.ToLowerInvariant();Runtime='Memory fixtures and production AST functions only';LiveCimCalls=0;LiveProcessActions=0;Cases=$results} | ConvertTo-Json -Depth 6

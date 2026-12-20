@@ -7,7 +7,8 @@ if(args.Length==1&&args[0]=="--installer-exit-fixture")
 }
 if(args.Length>0&&args[0]=="--hotspot-worker")
 {
-    int reads=0;while(await Console.In.ReadLineAsync() is string command){if(command=="keepalive")await Task.Delay(Timeout.Infinite);if(++reads>1)Environment.Exit(37);Console.WriteLine(Contract.Encode(new HotspotReply(true,new(false,"Unavailable",0,"fixture"))));await Console.Out.FlushAsync();}return;
+    await HotspotRecoveryTests.RunWorker(args);
+    return;
 }
 if(args.Length==2&&args[0]=="--crash-database")
 {
@@ -22,6 +23,50 @@ if(args.Length==2&&args[0]=="--verify-database"){_=new ToolboxStore(args[1],true
 int passed=0;
 void Check(bool condition,string message){if(!condition)throw new Exception(message);passed++;Console.WriteLine("PASS "+message);}
 void Rejected(Action action,string message){try{action();}catch(Exception ex)when(ex is InvalidDataException or System.Text.Json.JsonException){Check(true,message);return;}throw new Exception("未拒绝："+message);}
+if (args is [] or ["--hotspot-recovery"])
+{
+    await HotspotRecoveryTests.Run(Check);
+    if (args.Length == 1)
+    {
+        Console.WriteLine($"PASS {passed} hotspot recovery checks");
+        return;
+    }
+}
+if (args is ["--monitor-gap-commit", var eventId] && Guid.TryParseExact(eventId, "N", out _))
+{
+    // This fixture opens only the test parent's dedicated temporary database.
+    string path = Path.Combine(Path.GetTempPath(), "TunHotspot-gap-" + eventId);
+    if (!File.Exists(Path.Combine(path, "toolbox.db")) ||
+        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException();
+    var gap = new ObservedEvent { Id = eventId, Kind = "监测缺口", Name = "fixture", Detail = "restart" };
+    new ToolboxStore(path).AddMonitorEvents([gap, gap]);
+    Environment.Exit(42); // Between the durable event commit and alert delivery.
+    return;
+}
+if (args is ["--monitor-atomic"])
+{
+    await StorageRetentionTests.RunMonitorChecks(Check);
+    Console.WriteLine($"PASS {passed} monitor persistence checks");
+    return;
+}
+if (args is ["--storage-retention"])
+{
+    await StorageRetentionTests.Run(Check);
+    Console.WriteLine($"PASS {passed} storage retention checks");
+    return;
+}
+if (args is ["--kumiryo-recovery"])
+{
+    await KumiryoConfigTests.RunRecoveryChecks(Check);
+    Console.WriteLine($"PASS {passed} configuration recovery checks");
+    return;
+}
+if (args is ["--kumiryo-review"])
+{
+    await KumiryoConfigTests.RunReviewChecks(Check);
+    Console.WriteLine($"PASS {passed} configuration review checks");
+    return;
+}
 if(args is ["--kumiryo-template-catalog"])
 {
  var catalogRoot=Path.Combine(Path.GetTempPath(),"TunHotspot-template-catalog-tests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(catalogRoot);
@@ -34,6 +79,7 @@ try
 {
  SnapshotHistoryTests.Run(root, Check);
  if (args is ["--snapshot-history"]) return;
+ await StorageRetentionTests.Run(Check);
  var installRoot=Path.Combine(root,"installed");Directory.CreateDirectory(Path.Combine(installRoot,"Engine"));
  string uiFixture=Path.Combine(installRoot,"TunHotspot.exe"),engineFixture=Path.Combine(installRoot,"Engine","TunHotspot.Engine.exe");
  Check(SetupGate.InstallRoot(uiFixture)==installRoot&&SetupGate.InstallRoot(engineFixture)==installRoot,"界面与 Engine 使用同一安装锁目录");
@@ -54,9 +100,9 @@ try
  Check(!recovery.Observe(clock,true,"Off")&&!recovery.Observe(clock.AddSeconds(11),true,"Off"),"热点断开先等待稳定状态");
  Check(recovery.Observe(clock.AddSeconds(12),true,"Off"),"明确保持连接后才允许重连");
  recovery.AttemptStarted(clock.AddSeconds(12));
- Check(!recovery.Observe(clock.AddSeconds(13),true,"Off")&&!recovery.Observe(clock.AddSeconds(26),true,"Off"),"重连失败后的退避抑制频繁开关");
- Check(recovery.Observe(clock.AddSeconds(27),true,"Off"),"退避完成后允许下一次重连");
- recovery.AttemptStarted(clock.AddSeconds(27));recovery.Observe(clock.AddSeconds(28),true,"On");recovery.Observe(clock.AddSeconds(29),true,"Off");
+ Check(!recovery.Observe(clock.AddSeconds(13),true,"Off")&&!recovery.Observe(clock.AddSeconds(27),true,"Off"),"重连失败后的退避抑制频繁开关");
+ Check(recovery.Observe(clock.AddSeconds(28),true,"Off"),"退避完成后允许下一次重连");
+ recovery.AttemptStarted(clock.AddSeconds(28));recovery.Observe(clock.AddSeconds(29),true,"On");recovery.Observe(clock.AddSeconds(30),true,"Off");
  Check(recovery.Attempts==2,"短暂恢复不清空重试预算");
  recovery.AttemptStarted(clock.AddSeconds(60));
  Check(recovery.Exhausted&&!recovery.Observe(clock.AddMinutes(5),true,"Off"),"三次失败停止重试而非无限循环");
@@ -172,6 +218,8 @@ try
  var savedIncident=File.ReadAllText(incident.LogPath);Check(incident.Id.Length==12&&incident.ReadRetryAllowed&&!savedIncident.Contains("private-pass")&&!savedIncident.Contains("private-token")&&!savedIncident.Contains("cli-secret")&&diagnostics.Recent().Count==1,"独立诊断包含错误编号及重试边界并过滤常见凭据");
  var deniedRoot=Path.Combine(root,"blocked-diagnostics");Directory.CreateDirectory(deniedRoot);File.WriteAllText(Path.Combine(deniedRoot,"diagnostics"),"not a directory");var fallbackIncident=new DiagnosticLog(deniedRoot).Record("日志兜底测试",new IOException("QA"));
  Check(fallbackIncident.LogPath.Length>0&&fallbackIncident.StorageWarning.Length>0,"主诊断目录不可写时使用独立的备用日志目录");
+ await KumiryoConfigTests.RunReviewChecks(Check);
+ await KumiryoConfigTests.RunRecoveryChecks(Check);
  await KumiryoConfigTests.Run(root,Check);
  await KumiryoTemplateStatusTests.Run(root,Check);
  StartupEntry Entry(bool? enabled=true)=>new(){Id=new string('a',64),Provider="run",Category="普通登录启动",Name="QA fixture",Enabled=enabled,Mode="登录",Command="test.exe --token \"private-value\"",Configuration=new(){{"enabled",enabled?.ToString()??"unknown"}}};

@@ -58,7 +58,8 @@ public partial class App : Application
                 finally { Exit(); }
                 return;
             }
-            AppLog.Write("launch-started", new { pid = Environment.ProcessId, TunHotspot.Core.Contract.Elevated, version = TunHotspot.Core.Contract.ProductVersion });
+            if (!commandLine.Contains("--uninstall-user-integration") || commandLine.Contains("--qa-notification"))
+                AppLog.Write("launch-started", new { pid = Environment.ProcessId, TunHotspot.Core.Contract.Elevated, version = TunHotspot.Core.Contract.ProductVersion });
             if(commandLine.Contains("--qa-notification"))
             {
                 NotificationBridge.Register();

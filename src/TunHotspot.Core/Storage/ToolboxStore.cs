@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
 using SQLitePCL;
 using System.Text.RegularExpressions;
 
@@ -48,6 +49,23 @@ public sealed class ToolboxStore
             CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, time TEXT NOT NULL, data TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS event_time ON events(time);
+            CREATE TABLE IF NOT EXISTS monitor_gap_outbox (
+                event_id TEXT PRIMARY KEY, name TEXT NOT NULL, detail TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_usage (
+                id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, pending_through INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS event_bytes_insert AFTER INSERT ON events BEGIN
+                UPDATE event_usage SET bytes = bytes + octet_length(NEW.data) WHERE NEW.rowid > pending_through;
+            END;
+            CREATE TRIGGER IF NOT EXISTS event_bytes_delete AFTER DELETE ON events BEGIN
+                UPDATE event_usage SET bytes = bytes - octet_length(OLD.data) WHERE OLD.rowid > pending_through;
+            END;
+            CREATE TRIGGER IF NOT EXISTS event_bytes_update AFTER UPDATE OF data ON events BEGIN
+                UPDATE event_usage SET bytes = bytes + octet_length(NEW.data) - octet_length(OLD.data)
+                WHERE NEW.rowid > pending_through;
+            END;
+            INSERT OR IGNORE INTO event_usage VALUES(1, 0, COALESCE((SELECT MAX(rowid) FROM events), 0));
             CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending_ignore (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -174,6 +192,147 @@ public sealed class ToolboxStore
             finally { gate.ReleaseMutex(); }
         }
     }
+    // Before-update recovery is independent of manual backups and snapshot history.
+    // Retain the current verified point even if that one file exceeds the total budget.
+    private const long UpdateBackupBudget = 1L << 30;
+    private const int UpdateBackupCount = 2;
+    private static readonly Regex UpdateBackupName = new(
+        @"^before-update-[0-9]{8}-[0-9]{6}-(?:[a-f0-9]{32}|(?<generation>[a-f0-9]{32})-(?<digest>[A-F0-9]{64}))\.db\z",
+        RegexOptions.CultureInvariant);
+
+    public static string PrepareComponentUpdate(string root, string version) =>
+        PrepareComponentUpdate(root, version, UpdateBackupBudget);
+
+    internal static string PrepareComponentUpdate(string root, string version, long budget, long? availableBytes = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budget);
+        KumiryoPrivateFiles.NoLinks(root);
+        root = KumiryoPrivateFiles.Physical(root);
+        string sourcePath = Path.Combine(root, "toolbox.db");
+        KumiryoPrivateFiles.NoLinks(sourcePath);
+        KumiryoPrivateFiles.NoLinks(MaintenanceFile(root));
+        using var lease = new FileStream(MaintenanceFile(root), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        // Do not construct ToolboxStore here. Even a successful open can change schema
+        // and prune history. A closed DELETE-mode database is a standalone rollback image.
+        using var original = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (HasSidecar(sourcePath)) throw new IOException("升级前仍有数据库旁日志，已保留原件并停止备份。");
+        if (!IsToolboxDatabase(sourcePath))
+            throw new InvalidDataException("升级前数据库结构、版本或完整性校验失败，未执行迁移。");
+        string digest = Convert.ToHexString(SHA256.HashData(original));
+        string generation = Contract.Hash(version + "\n" + digest)[..32];
+        var candidates = new DirectoryInfo(root).EnumerateFiles("before-update-*.db")
+            .Where(file => UpdateBackupName.IsMatch(file.Name) && (file.Attributes & FileAttributes.ReparsePoint) == 0)
+            .OrderByDescending(file => file.LastWriteTimeUtc).ThenByDescending(file => file.Name, StringComparer.Ordinal).ToList();
+        var existing = candidates.FirstOrDefault(file =>
+            file.Name.EndsWith($"-{generation}-{digest}.db", StringComparison.Ordinal) && ValidUpdateBackup(file, digest));
+        if (existing is not null)
+        {
+            RotateUpdateBackups(existing, candidates, budget);
+            return existing.FullName;
+        }
+
+        long free = availableBytes ?? new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace;
+        if (free - original.Length < 64L * 1024 * 1024)
+            throw new IOException("可用空间不足以安全建立升级前备份，已保留原数据库与已有恢复点。");
+
+        string partial = Path.Combine(root, $"before-update-{Guid.NewGuid():N}.partial");
+        bool created = false;
+        try
+        {
+            using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                original.Position = 0;
+                original.CopyTo(output);
+                output.Flush(true);
+            }
+            if (!ValidUpdateBackup(new FileInfo(partial), digest))
+                throw new InvalidDataException("升级前备份未通过内容、数据库完整性或版本校验，保留已有恢复点。");
+            string path = Path.Combine(root, $"before-update-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{generation}-{digest}.db");
+            File.Move(partial, path);
+            created = false;
+            RotateUpdateBackups(new FileInfo(path), candidates, budget);
+            return path;
+        }
+        finally
+        {
+            if (created) File.Delete(partial);
+        }
+    }
+
+    private static bool HasSidecar(string path) =>
+        File.Exists(path + "-journal") || File.Exists(path + "-wal") || File.Exists(path + "-shm");
+
+    private static bool IsToolboxDatabase(string path)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        db.Open();
+        using var check = db.CreateCommand();
+        check.CommandText = "PRAGMA journal_mode";
+        if (check.ExecuteScalar() as string != "delete") return false;
+        // Verify stable v1 table/column signatures, without requiring later snapshot or usage tables.
+        check.CommandText = """
+            WITH required(name, columns) AS (VALUES
+                ('metadata','key,value'), ('events','id,time,data'), ('snapshots','id,time,hash,data'),
+                ('alerts','id,data'), ('watches','id,data'), ('control_history','id,data'))
+            SELECT COUNT(*) FROM required r JOIN sqlite_schema s ON s.type='table' AND s.name=r.name
+            WHERE (SELECT group_concat(name, ',' ORDER BY cid) FROM pragma_table_info(r.name))=r.columns
+            """;
+        if ((long)check.ExecuteScalar()! != 6) return false;
+        check.CommandText = "SELECT value FROM metadata WHERE key='schema'";
+        if (check.ExecuteScalar() as string != Contract.Encode("1")) return false;
+        check.CommandText = "PRAGMA integrity_check";
+        return check.ExecuteScalar() as string == "ok";
+    }
+
+    private static bool ValidUpdateBackup(FileInfo file, string digest)
+    {
+        try
+        {
+            KumiryoPrivateFiles.NoLinks(file.FullName);
+            if (HasSidecar(file.FullName) || file.Length == 0) return false;
+            using var stream = File.OpenRead(file.FullName);
+            return Convert.ToHexString(SHA256.HashData(stream)) == digest && IsToolboxDatabase(file.FullName);
+        }
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private static void RotateUpdateBackups(FileInfo current, List<FileInfo> candidates, long budget)
+    {
+        long retained = current.Length;
+        int copies = 1, skipped = 0;
+        long unknownBytes = 0;
+        foreach (var prior in candidates)
+        {
+            if (prior.FullName.Equals(current.FullName, StringComparison.OrdinalIgnoreCase)) continue;
+            var digest = UpdateBackupName.Match(prior.Name).Groups["digest"];
+            // No ownership proof was recorded with legacy GUID names, even for valid SQLite files.
+            if (!digest.Success || !ValidUpdateBackup(prior, digest.Value))
+            {
+                skipped++;
+                unknownBytes += prior.Length;
+                continue;
+            }
+            if (copies < UpdateBackupCount && prior.Length <= budget - retained)
+            {
+                retained += prior.Length;
+                copies++;
+                continue;
+            }
+            try { KumiryoPrivateFiles.NoLinks(prior.FullName); prior.Delete(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                skipped++;
+                unknownBytes += prior.Length;
+            }
+        }
+        if (skipped > 0 || retained > budget)
+            new DiagnosticLog(current.DirectoryName!).Event("数据库", "警告", "升级前备份保留情况",
+                $"已核验保留 {copies} 份，未确认归属或无法清理 {skipped} 份。超出预算 {Math.Max(0, retained + unknownBytes - budget)} 字节。");
+    }
+
     private static void CopyBackupPages(SqliteConnection source, SqliteConnection backup, CancellationToken cancellationToken)
     {
         using var copy = raw.sqlite3_backup_init(backup.Handle!, "main", source.Handle!, "main");
@@ -282,6 +441,64 @@ public sealed class ToolboxStore
     public void RemoveWatch(string id) => Execute("DELETE FROM watches WHERE id=$id", ("$id", id));
     private const string UpsertAlert = "INSERT INTO alerts VALUES($id,$data) ON CONFLICT(id) DO UPDATE SET data=excluded.data";
     public void SaveAlert(AlertEvent alert) => Execute(UpsertAlert, ("$id", alert.Id), ("$data", Contract.Encode(alert)));
+    // Consume one record per transaction. The alert increment and acknowledgement
+    // either both commit or both roll back, even if another writer is recovering.
+    internal void FlushMonitorGaps(Action<int>? reportPending = null)
+    {
+        using var db = Open();
+        LimitEventLockWait(db);
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM monitor_gap_outbox";
+        int pending = checked((int)(long)command.ExecuteScalar()!);
+        reportPending?.Invoke(pending);
+        for (int i = 0; i < pending; i++)
+        {
+            using var tx = db.BeginTransaction();
+            command.Transaction = tx;
+            command.CommandText = "SELECT event_id,name,detail FROM monitor_gap_outbox ORDER BY rowid LIMIT 1";
+            string id, name, detail;
+            using (var row = command.ExecuteReader())
+            {
+                if (!row.Read()) return;
+                id = row.GetString(0);
+                name = row.GetString(1);
+                detail = row.GetString(2);
+            }
+            SaveMonitorGap(db, tx, name, detail);
+            command.CommandText = "DELETE FROM monitor_gap_outbox WHERE event_id=$id";
+            command.Parameters.AddWithValue("$id", id);
+            if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("监测缺口待写记录已变化。");
+            command.Parameters.Clear();
+            tx.Commit();
+            reportPending?.Invoke(pending - i - 1);
+        }
+    }
+
+    private static void SaveMonitorGap(SqliteConnection db, SqliteTransaction tx, string name, string detail)
+    {
+        using var command = db.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = "SELECT data FROM alerts";
+        string key = Contract.Hash("monitor|" + name);
+        AlertEvent? alert = null;
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                var existing = Contract.Decode<AlertEvent>(reader.GetString(0));
+                if (existing.EntryId == key && !existing.Resolved && existing.Actual == detail &&
+                    (alert is null || existing.LastSeen > alert.LastSeen)) alert = existing;
+            }
+        }
+        if (alert is null) alert = new() { EntryId = key, Title = "监测覆盖需要核实：" + name,
+            Expected = "采集链路可用", Actual = detail, Evidence = "监测故障记录，不表示其他软件修改了启动配置。" };
+        else { alert.LastSeen = DateTimeOffset.UtcNow; alert.Count++; }
+        command.CommandText = UpsertAlert;
+        command.Parameters.AddWithValue("$id", alert.Id);
+        command.Parameters.AddWithValue("$data", Contract.Encode(alert));
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("监测缺口告警未保存。");
+    }
+
     public void MergeRemoteAlerts(IEnumerable<AlertEvent> alerts)
     {
         var incoming = alerts.ToList();
@@ -401,17 +618,157 @@ public sealed class ToolboxStore
                 Evidence = $"首次发现于 {snapshot.Finished.ToLocalTime():yyyy-MM-dd HH:mm:ss}；扫描 {snapshot.Id}；权限 {snapshot.Privilege}。修改来源及实际写入时刻未确认。\n{current?.Source}\n{current?.Command}" });
         }
     }
-    public void AddEvents(IEnumerable<ObservedEvent> events)
+    internal const long EventCapacityBytes = 450L * 1024 * 1024;
+    private const int EventTrimBatch = 512;
+
+    public void AddEvents(IEnumerable<ObservedEvent> events) => AddEvents(events, EventCapacityBytes);
+
+    internal const int EventBatchLimit = 300;
+
+    // Imported events already carry their own remote alerts. Only live observations
+    // create local reminders. The outbox survives event retention and process exit.
+    internal void AddMonitorEvents(IReadOnlyList<ObservedEvent> events)
     {
-        using var db = Open(); using var tx = db.BeginTransaction(); using var c = db.CreateCommand(); c.Transaction = tx;
-        c.CommandText = "INSERT OR IGNORE INTO events VALUES($id,$time,$data)";
-        var id = c.Parameters.Add("$id", SqliteType.Text); var time = c.Parameters.Add("$time", SqliteType.Text); var data = c.Parameters.Add("$data", SqliteType.Text);
-        foreach (var e in events) { id.Value = e.Id; time.Value = e.Time.ToString("O"); data.Value = Contract.Encode(e); c.ExecuteNonQuery(); }
-        tx.Commit();
+        if (events.Count > EventBatchLimit) throw new ArgumentOutOfRangeException(nameof(events));
+        AddEvents(events, EventCapacityBytes, monitor: true);
     }
-    public void Maintain()
+
+    internal void AddEvents(IEnumerable<ObservedEvent> events, long capacity) =>
+        AddEvents(events, capacity, monitor: false);
+
+    private void AddEvents(IEnumerable<ObservedEvent> events, long capacity, bool monitor)
     {
-        Execute("DELETE FROM events WHERE time < $time", ("$time", DateTimeOffset.UtcNow.AddDays(-7).ToString("O")));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        using var db = Open();
+        LimitEventLockWait(db);
+        foreach (var batch in events.Chunk(EventBatchLimit))
+        {
+            using var tx = db.BeginTransaction();
+            using var c = db.CreateCommand();
+            c.Transaction = tx;
+            c.CommandText = "INSERT OR IGNORE INTO events VALUES($id,$time,$data)";
+            var id = c.Parameters.Add("$id", SqliteType.Text);
+            var time = c.Parameters.Add("$time", SqliteType.Text);
+            var data = c.Parameters.Add("$data", SqliteType.Text);
+            using var enqueue = db.CreateCommand();
+            enqueue.Transaction = tx;
+            enqueue.CommandText = "INSERT INTO monitor_gap_outbox VALUES($event,$name,$detail)";
+            int oversized = 0, queued = 0;
+            foreach (var item in batch)
+            {
+                string text = Contract.Encode(item);
+                if (System.Text.Encoding.UTF8.GetByteCount(text) > capacity) { oversized++; continue; }
+                id.Value = item.Id;
+                time.Value = item.Time.ToUniversalTime().ToString("O");
+                data.Value = text;
+                if (c.ExecuteNonQuery() != 1 || !monitor || item.Kind != "监测缺口") continue;
+                enqueue.Parameters.AddWithValue("$event", item.Id);
+                enqueue.Parameters.AddWithValue("$name", item.Name);
+                enqueue.Parameters.AddWithValue("$detail", item.Detail);
+                if (enqueue.ExecuteNonQuery() != 1) throw new InvalidDataException("监测缺口待写记录未保存。");
+                enqueue.Parameters.Clear();
+                queued++;
+            }
+            if (queued > 0)
+            {
+                // Bound the shared queue under the same SQLite write lock, including
+                // simultaneous monitor processes. Retry after draining older records.
+                c.CommandText = "SELECT COUNT(*) FROM monitor_gap_outbox";
+                if ((long)c.ExecuteScalar()! > EventBatchLimit)
+                    throw new IOException("监测缺口待写队列已满，请先处理此前的记录。");
+            }
+            bool more = TrimEventBatch(db, tx, capacity, oversized, foreground: true);
+            tx.Commit();
+            if (more) TrimEvents(db, capacity, default);
+        }
+    }
+
+    // The cursor covers pre-upgrade rows only. Count a bounded suffix at a time under
+    // the same write lock as the triggers, so a restart never double-counts a batch.
+    private static bool TrimEventBatch(SqliteConnection db, SqliteTransaction tx, long capacity, int oversized = 0, bool foreground = false)
+    {
+        using var c = db.CreateCommand();
+        c.Transaction = tx;
+        c.CommandText = "SELECT pending_through FROM event_usage";
+        long pending = (long)c.ExecuteScalar()!;
+        if (pending > 0)
+        {
+            c.CommandText = """
+                UPDATE event_usage SET (bytes,pending_through) = (
+                    SELECT event_usage.bytes + COALESCE(SUM(size),0), COALESCE(MIN(n)-1,0)
+                    FROM (SELECT rowid AS n, octet_length(data) AS size FROM events
+                          WHERE rowid <= $end ORDER BY rowid DESC LIMIT 4096)
+                )
+                """;
+            c.Parameters.AddWithValue("$end", pending);
+            c.ExecuteNonQuery();
+        }
+        c.CommandText = "SELECT bytes FROM event_usage";
+        long excess = (long)c.ExecuteScalar()! - capacity;
+        int removed = 0;
+        if (excess > 0)
+        {
+            c.CommandText = "SELECT octet_length(data) FROM events ORDER BY time,rowid LIMIT $batch";
+            c.Parameters.AddWithValue("$batch", EventTrimBatch);
+            using (var reader = c.ExecuteReader())
+            {
+                while (excess > 0 && reader.Read()) { excess -= reader.GetInt64(0); removed++; }
+            }
+            if (removed == 0) throw new InvalidDataException("事件容量统计与记录不一致，已停止本轮清理。");
+            c.CommandText = "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY time,rowid LIMIT $count)";
+            c.Parameters.AddWithValue("$count", removed);
+            c.ExecuteNonQuery();
+        }
+        if (oversized + removed > 0)
+        {
+            c.CommandText = "INSERT OR REPLACE INTO metadata VALUES('eventRetention',$message)";
+            c.Parameters.AddWithValue("$message", Contract.Encode($"本批清理最旧事件 {removed} 条，跳过单条超限事件 {oversized} 条。长期告警不受影响。"));
+            c.ExecuteNonQuery();
+        }
+        // Do not make a foreground write synchronously migrate the entire legacy log.
+        // Startup maintenance drains the cursor; every writer also advances one slice.
+        return pending > 0 ? !foreground : excess > 0;
+    }
+
+    private static void TrimEvents(SqliteConnection db, long capacity, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            using var tx = db.BeginTransaction();
+            bool more = TrimEventBatch(db, tx, capacity);
+            tx.Commit();
+            if (!more) return;
+        }
+    }
+
+    private static void LimitEventLockWait(SqliteConnection db)
+    {
+        db.DefaultTimeout = 1;
+        using var command = db.CreateCommand();
+        command.CommandText = "PRAGMA busy_timeout=500";
+        command.ExecuteNonQuery();
+    }
+
+    internal void MaintainEvents(long capacity, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        token.ThrowIfCancellationRequested();
+        using var db = Open();
+        LimitEventLockWait(db);
+        using var c = db.CreateCommand();
+        c.CommandText = "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE time < $time ORDER BY time,rowid LIMIT $batch)";
+        c.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.AddDays(-7).ToString("O"));
+        c.Parameters.AddWithValue("$batch", EventTrimBatch);
+        while (c.ExecuteNonQuery() == EventTrimBatch) token.ThrowIfCancellationRequested();
+        TrimEvents(db, capacity, token);
+    }
+
+    public void Maintain() => Maintain(default);
+    internal void Maintain(CancellationToken token)
+    {
+        MaintainEvents(EventCapacityBytes, token);
+        token.ThrowIfCancellationRequested();
         Execute("DELETE FROM snapshots WHERE time < $time", ("$time", DateTimeOffset.UtcNow.AddDays(-30).ToString("O")));
         using (var db = Open())
         {
@@ -423,12 +780,7 @@ public sealed class ToolboxStore
             }
             ReclaimSnapshotPages(db, all: overCapacity);
         }
-        var size = Query("SELECT CAST(COALESCE(SUM(length(data)),0) AS TEXT) FROM events").FirstOrDefault();
-        if (long.TryParse(size, out var bytes) && bytes > 450L * 1024 * 1024)
-        {
-            Execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY time LIMIT (SELECT MAX(1,COUNT(*)/4) FROM events))");
-            Set("eventRetention", "高流量事件达到容量阈值，已清理最旧记录；长期告警不受影响。");
-        }
+        Set("lastMaintenanceUtc", DateTimeOffset.UtcNow);
     }
     private void ReclaimSnapshotPages(SqliteConnection db, bool all)
     {
