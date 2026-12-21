@@ -51,8 +51,9 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
   return $error
  }
  function Reset-Case([string]$caseName){
-  $script:caseName=$caseName;$script:scan=0;$script:openCalls=0;$script:ownerCalls=0;$script:signals=0;$script:sleeps=0
+  $script:caseName=$caseName;$script:scan=0;$script:openCalls=0;$script:ownerCalls=0;$script:signals=0;$script:sleeps=0;$script:ownedProcessPass=0
   $script:created=[Collections.Generic.List[object]]::new()
+  $script:diagnosticLines=[Collections.Generic.List[string]]::new()
   $script:steps=[Collections.Generic.List[string]]::new()
   $script:lastFailure=''
   $script:Target='C:\Synthetic-Upgrade-Process-Races\TunHotspot'
@@ -61,6 +62,7 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
   $script:epoch=[datetime]::SpecifyKind([datetime]'2026-01-01T00:00:00',[DateTimeKind]::Utc)
   [ToolboxUpgradeNative]::UiRequests=0
  }
+ function Write-Host([object[]]$Object){$script:diagnosticLines.Add(($Object -join ' '))}
  function New-Snapshot([int]$id=2100000001){
   [pscustomobject]@{Name='TunHotspot.exe';ProcessId=$id;ExecutablePath=(Join-Path $script:Target 'TunHotspot.exe');CreationDate=$script:epoch;CommandLine='synthetic.exe'}
  }
@@ -110,9 +112,9 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
   $script:ownerCalls++
   $p=$script:created[$script:created.Count-1]
   if($script:caseName -eq 'owner-probe-error'){$p.ProbeError=$true}
-  if($script:caseName -in @('owner-gone','owner-denied-gone') -or
+  if($script:caseName -in @('owner-gone','owner-gone-budget','owner-denied-gone') -or
      ($script:caseName -eq 'batch-race' -and $InputObject.ProcessId -eq 2100000002)){$p.Gone=$true}
-  if($script:caseName -in @('owner-gone','owner-live','owner-probe-error') -or
+  if($script:caseName -in @('owner-gone','owner-gone-budget','owner-live','owner-probe-error') -or
      ($script:caseName -eq 'batch-race' -and $InputObject.ProcessId -eq 2100000002)){
    throw (New-CimFailure ([Microsoft.Management.Infrastructure.NativeErrorCode]::NotFound))
   }
@@ -142,17 +144,18 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
   switch($caseName){
    'empty' {Assert (@(Owned-Processes).Count -eq 0) 'Empty snapshot returned a process.';Assert ($script:scan -eq 1) 'Unexpected empty scans.'}
    'close-empty' {Close-Owned;Assert ($script:scan -eq 2 -and $script:sleeps -eq 1) 'Stable absence needs two checks.'}
-   'valid-ui' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq '界面') 'UI identity not retained.';Assert ($script:ownerCalls -eq 1) 'UI owner was not checked.';foreach($entry in $entries){$entry.Process.Dispose()}}
-   'allowed-mcp' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq 'Codex 分析桥接') 'MCP role changed.';foreach($entry in $entries){$entry.Process.Dispose()}}
-   'allowed-hotspot' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq '热点状态工作进程') 'Hotspot role changed.';foreach($entry in $entries){$entry.Process.Dispose()}}
+   'valid-ui' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq '界面') 'UI identity not retained.';Assert ($script:ownerCalls -eq 1) 'UI owner was not checked.';Assert (($script:diagnosticLines -join "`n") -match 'name=TunHotspot\.exe role=ui starttime=stable outcome=owner-verified') 'Verified UI diagnostic fields missing.';foreach($entry in $entries){$entry.Process.Dispose()}}
+   'allowed-mcp' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq 'Codex 分析桥接') 'MCP role changed.';Assert (($script:diagnosticLines -join "`n") -match 'name=TunHotspot\.Engine\.exe role=codex-mcp starttime=stable outcome=owner-verified') 'Verified MCP role diagnostic missing.';foreach($entry in $entries){$entry.Process.Dispose()}}
+   'allowed-hotspot' {$entries=@(Owned-Processes);Assert ($entries.Count -eq 1 -and $entries[0].Role -eq '热点状态工作进程') 'Hotspot role changed.';Assert (($script:diagnosticLines -join "`n") -match 'name=TunHotspot\.Engine\.exe role=hotspot-worker starttime=stable outcome=owner-verified') 'Verified worker role diagnostic missing.';foreach($entry in $entries){$entry.Process.Dispose()}}
    'other-install' {Assert (@(Owned-Processes).Count -eq 0) 'A different known install was selected.';Assert ($script:openCalls -eq 0) 'A different install handle was opened.'}
    {$_ -in @('open-exit','handle-exit','handle-invalid87','identity-exit','owner-gone','batch-race')} {
     Assert (@(Owned-Processes).Count -eq 0) 'Stale snapshot escaped.'
     Assert ($script:scan -eq 2) 'Confirmed exit did not trigger exactly one fresh scan.'
     Assert ($script:signals -eq 0) 'Partial stale batch was signalled.'
    }
-   'owner-live' {Reject {Owned-Processes} 'step|步骤=owner';Assert ($script:lastFailure -match 'WBEM=0x80041002') 'WBEM code was lost.'}
-   {$_ -in @('owner-denied','owner-denied-gone')} {Reject {Owned-Processes} 'WBEM=0x80041003';Assert ($script:scan -eq 1) 'AccessDenied was retried or ignored.'}
+   'owner-live' {Reject {Owned-Processes} 'step|步骤=owner';Assert ($script:lastFailure -match 'WBEM=0x80041002') 'WBEM code was lost.';Assert ($script:scan -eq 1 -and $script:created.Count -eq 1 -and -not $script:created[0].Gone) 'A live candidate after owner NotFound was retried or treated as exited.';Assert ($script:signals -eq 0) 'An owner-unknown live process was signalled.';Assert (($script:diagnosticLines -join "`n") -match 'outcome=owner-notfound-live WBEM=0x80041002') 'Live owner-not-found diagnostic missing.'}
+   'owner-gone-budget' {Reject {Owned-Processes} '3 次身份核对期间持续退出';Assert ($script:scan -eq 3 -and $script:ownerCalls -eq 3) 'Repeated confirmed exits exceeded or bypassed the scan budget.';Assert ($script:signals -eq 0) 'A confirmed-exit race was signalled as live.';$raceLines=@($script:diagnosticLines|Where-Object {$_ -match 'outcome=owner-notfound-exited'});Assert ($raceLines.Count -eq 3) 'Each confirmed owner-query exit was not recorded once.';for($i=0;$i -lt 3;$i++){Assert ($raceLines[$i] -match ('pass=1 scan={0}/3 candidate=1 PID=2100000001 name=TunHotspot\.exe role=unresolved starttime=stable outcome=owner-notfound-exited WBEM=0x80041002' -f ($i+1))) 'Owner race diagnostics lost pass, scan, sanitized identity state, or bounded order.'}}
+   {$_ -in @('owner-denied','owner-denied-gone')} {Reject {Owned-Processes} 'WBEM=0x80041003';Assert ($script:scan -eq 1) 'AccessDenied was retried or ignored.';Assert ($script:signals -eq 0) 'An owner-denied process was signalled.'}
    'handle-denied' {Reject {Owned-Processes} 'Win32=5';Assert ($script:scan -eq 1) 'Handle AccessDenied was retried.'}
    'enumeration-denied' {Reject {Owned-Processes} '步骤=enumerate';Assert ($script:scan -eq 1) 'Enumeration denial was retried.'}
    'owner-probe-error' {Reject {Owned-Processes} 'unverifiable exit';Assert ($script:lastFailure -match 'WBEM=0x80041002') 'Original owner error was lost when exit verification failed.';Assert ($script:scan -eq 1) 'Unverifiable exit was ignored.'}
@@ -165,12 +168,13 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
    'unsupported-worker' {Reject {Owned-Processes} '其他任务'}
    'batch-denied' {Reject {Owned-Processes} 'WBEM=0x80041003';Assert ($script:created.Count -eq 2) 'Batch fixture did not acquire both handles.'}
    'scan-budget' {Reject {Owned-Processes} '3 次';Assert ($script:scan -eq 3) 'Snapshot retry budget changed.'}
-   'restart-budget' {Reject {Close-Owned} '反复被重新拉起';Assert ($script:scan -eq 4 -and $script:signals -eq 3) 'Restart/close budget was not finite.'}
+   'restart-budget' {Reject {Close-Owned} '3 次退出请求后仍未稳定退出';Assert ($script:scan -eq 4 -and $script:signals -eq 3) 'Close budget was not finite.';$accepted=@($script:diagnosticLines|Where-Object {$_ -match 'outcome=owner-verified'});Assert ($accepted.Count -eq 4) 'Accepted process candidates were not diagnosed by pass.';for($i=0;$i -lt 4;$i++){Assert ($accepted[$i] -match ('pass={0} scan=1/3 candidate=1 PID=2100000001 name=TunHotspot\.exe role=ui starttime=stable outcome=owner-verified' -f ($i+1))) 'Close pass diagnostics did not distinguish repeated live candidates.'}}
    'poll-budget' {Reject {Close-Owned} '无法稳定解除';Assert ($script:scan -eq 16 -and $script:signals -eq 0) 'Empty/nonempty polling budget changed.'}
    default {throw ('Unknown fixture: '+$caseName)}
   }
   if($script:lastFailure -match '安装进程检查失败'){Assert ($script:lastFailure -match '尚未备份或替换程序') 'Prepare failure lost its pre-backup boundary.'}
   foreach($p in $script:created){Assert ($p.DisposeCount -gt 0) ('Leaked fixture handle in '+$caseName);Assert ($p.KillCount -eq 0) 'Fixture unexpectedly used the force-exit branch.'}
+  foreach($line in $script:diagnosticLines){Assert ($line -notmatch 'S-1-|C:\\|CommandLine|ExecutablePath|--mcp|--hotspot-worker') 'Sanitized diagnostics exposed account, path, or command-line data.'}
   return [pscustomobject]@{Name=$caseName;Success=$true;Scans=$script:scan;OwnerQueries=$script:ownerCalls;FixtureHandles=$script:created.Count;ExitSignals=$script:signals;Failure=$script:lastFailure}
  }
  Export-ModuleMember -Function Verify-Case
@@ -178,7 +182,7 @@ $module=New-Module -Name ('UpgradeProcessRaces_'+[guid]::NewGuid().ToString('N')
 $results=[Collections.Generic.List[object]]::new()
 $cases=@('empty','close-empty','valid-ui','allowed-mcp','allowed-hotspot','other-install',
  'open-exit','handle-exit','handle-invalid87','identity-exit','owner-gone','batch-race',
- 'owner-live','owner-denied','owner-denied-gone','handle-denied','enumeration-denied','owner-probe-error',
+ 'owner-live','owner-gone-budget','owner-denied','owner-denied-gone','handle-denied','enumeration-denied','owner-probe-error',
  'other-owner','empty-owner','owner-status','unknown-path','changed-path','pid-reuse','unsupported-worker','batch-denied',
  'scan-budget','restart-budget','poll-budget')
 try{
