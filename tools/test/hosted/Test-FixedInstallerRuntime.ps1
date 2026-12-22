@@ -26,9 +26,9 @@ function Get-VerifiedHarnessBinding{
  if(-not $bindingPath -or -not(Test-Path -LiteralPath $bindingPath -PathType Leaf)){throw 'Runtime source binding is missing'}
  $binding=Get-Content -LiteralPath $bindingPath -Raw -Encoding UTF8|ConvertFrom-Json
  if($binding.triggerSHA -cne $env:HARNESS_TRIGGER_SHA -or $binding.triggerTree -cne $triggerTree -or $binding.triggerWorkflowBlob -cne $triggerWorkflowBlob -or $binding.harnessSHA -cne $sha -or $binding.harnessTree -cne $tree){throw 'Runtime source binding metadata differs'}
- $expected=@('.github/workflows/candidate-installer-runtime.yml','tools/test/hosted/Get-FixedInstallerInputs.ps1','tools/test/hosted/Test-FixedInstallerRuntime.ps1','tools/test/hosted/FixedInstaller.Common.ps1','tools/test/hosted/FixedInstaller.Cases.ps1','tools/test/hosted/FixedInstaller.Recovery.ps1')
+ $expected=@('.github/workflows/candidate-installer-runtime.yml','tools/test/hosted/Get-FixedInstallerInputs.ps1','tools/test/hosted/Test-FixedInstallerRuntime.ps1','tools/test/hosted/FixedInstaller.Common.ps1','tools/test/hosted/FixedInstaller.Cases.ps1','tools/test/hosted/FixedInstaller.Recovery.ps1','installer/scripts/Upgrade-Coordinator.ps1')
  $files=@($binding.files)
- if($files.Count -ne $expected.Count -or @($files.path|Sort-Object -Unique).Count -ne $expected.Count){throw 'Runtime source binding must contain exactly six unique files'}
+ if($files.Count -ne $expected.Count -or @($files.path|Sort-Object -Unique).Count -ne $expected.Count){throw 'Runtime source binding must contain exactly seven unique files'}
  foreach($path in $expected){
   $entry=@($files|Where-Object path -CEQ $path)
   if($entry.Count -ne 1 -or $entry[0].blob -notmatch '^[0-9a-f]{40}$'){throw 'Runtime source binding path missing, duplicated or malformed'}
