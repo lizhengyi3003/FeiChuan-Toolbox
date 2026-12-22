@@ -31,9 +31,9 @@ $bindingPath=$env:HARNESS_SOURCE_BINDING_PATH
 if(-not $bindingPath -or -not(Test-Path -LiteralPath $bindingPath -PathType Leaf)){throw 'Harness source binding is missing'}
 $harnessSourceBinding=Get-Content -LiteralPath $bindingPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if($harnessSourceBinding.triggerSHA -cne $env:HARNESS_TRIGGER_SHA -or $harnessSourceBinding.triggerTree -cne $triggerTree -or $harnessSourceBinding.triggerWorkflowBlob -cne $triggerWorkflowBlob -or $harnessSourceBinding.harnessSHA -cne $reviewedHarnessSHA -or $harnessSourceBinding.harnessTree -cne $reviewedHarnessTree){throw 'Harness source binding metadata differs'}
-$expectedHarnessFiles=@('.github/workflows/candidate-installer-runtime.yml','tools/test/hosted/Get-FixedInstallerInputs.ps1','tools/test/hosted/Test-FixedInstallerRuntime.ps1','tools/test/hosted/FixedInstaller.Common.ps1','tools/test/hosted/FixedInstaller.Cases.ps1','tools/test/hosted/FixedInstaller.Recovery.ps1')
+$expectedHarnessFiles=@('.github/workflows/candidate-installer-runtime.yml','tools/test/hosted/Get-FixedInstallerInputs.ps1','tools/test/hosted/Test-FixedInstallerRuntime.ps1','tools/test/hosted/FixedInstaller.Common.ps1','tools/test/hosted/FixedInstaller.Cases.ps1','tools/test/hosted/FixedInstaller.Recovery.ps1','installer/scripts/Upgrade-Coordinator.ps1')
 $boundHarnessFiles=@($harnessSourceBinding.files)
-if($boundHarnessFiles.Count -ne $expectedHarnessFiles.Count -or @($boundHarnessFiles.path | Sort-Object -Unique).Count -ne $expectedHarnessFiles.Count){throw 'Harness source binding must contain six unique source paths'}
+if($boundHarnessFiles.Count -ne $expectedHarnessFiles.Count -or @($boundHarnessFiles.path | Sort-Object -Unique).Count -ne $expectedHarnessFiles.Count){throw 'Harness source binding must contain seven unique source paths'}
 foreach($file in $expectedHarnessFiles){
  $bound=@($boundHarnessFiles | Where-Object path -CEQ $file)
  if($bound.Count -ne 1){throw 'Harness source binding path missing or duplicated'}
