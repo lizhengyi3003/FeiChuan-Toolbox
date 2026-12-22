@@ -32,7 +32,7 @@ Invoke-Case '01-current-user-clean' {
  $script:userScenario=New-Scenario 'current-user'
  $r=Run-Setup candidate $script:userScenario CURRENTUSER '01-user-clean'
  Assert-Fixture ($r.ExitCode -eq 0) 'Current-user clean installation failed'
- $installed=Verify-Installed $script:userScenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+ $installed=Verify-Installed $script:userScenario CURRENTUSER '1.6.9' $script:Expected.sourceCommit
  $script:userData=Seed-Data $script:userScenario
  $op=Find-Operation $script:userScenario $r.Log 'Committed'
  return @{Installation=$installed;EmbeddedCoordinatorSHA256=$op.CoordinatorSHA256;FirstInstallBackupFiles=$op.BackupFilesVerified}
@@ -52,7 +52,7 @@ Invoke-Case '02-same-version-shortcut-ownership' {
   $otherHash=(Get-FileHash -LiteralPath $other).Hash
   $r=Run-Setup candidate $script:userScenario CURRENTUSER '02-user-overlay'
   Assert-Fixture ($r.ExitCode -eq 0) 'Same-version overlay failed'
-  $installed=Verify-Installed $script:userScenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+  $installed=Verify-Installed $script:userScenario CURRENTUSER '1.6.9' $script:Expected.sourceCommit
   Assert-Fixture (-not(Test-Path -LiteralPath $same)) 'Owned old shortcut was not removed'
   Assert-Fixture ((Get-FileHash -LiteralPath $other).Hash -eq $otherHash) 'Different-target shortcut was modified'
   Assert-Fixture (Same-Tree $script:userData (Get-Tree $script:userScenario.Data)) 'Same-version installation changed synthetic data'
@@ -69,7 +69,7 @@ Invoke-Case '04-all-users-clean' {
  $script:machineScenario=New-Scenario 'all-users'
  $r=Run-Setup candidate $script:machineScenario ALLUSERS '04-machine-clean'
  Assert-Fixture ($r.ExitCode -eq 0) 'All-users clean installation failed'
- $installed=Verify-Installed $script:machineScenario ALLUSERS '1.6.8' $script:Expected.sourceCommit
+ $installed=Verify-Installed $script:machineScenario ALLUSERS '1.6.9' $script:Expected.sourceCommit
  $script:machineData=Seed-Data $script:machineScenario
  $op=Find-Operation $script:machineScenario $r.Log 'Committed'
  return @{Installation=$installed;EmbeddedCoordinatorSHA256=$op.CoordinatorSHA256}
@@ -92,7 +92,7 @@ Invoke-Case '06-renamed-unrelated-executable-refused' {
  Assert-Fixture (-not(Registration CURRENTUSER) -and -not(Registration ALLUSERS)) 'Refusal wrote installation registration'
  return @{ExitCode=$r.ExitCode;UnrelatedFilesUnchanged=$true;NoRegistration=$true;UnrelatedExecutableStarted=$false}
 }
-Invoke-Case '07-formal-167-to-candidate-168' {
+Invoke-Case '07-formal-167-to-candidate-169' {
  $script:upgradeScenario=New-Scenario 'upgrade'
  $seed=Run-Setup previous $script:upgradeScenario CURRENTUSER '07a-seed-167'
  Assert-Fixture ($seed.ExitCode -eq 0) 'Official 1.6.7 guest seed failed'
@@ -100,9 +100,9 @@ Invoke-Case '07-formal-167-to-candidate-168' {
  $script:upgradeData=Seed-Data $script:upgradeScenario
  $beforeUpgrade=Save-DataEvidenceComparison $script:upgradeScenario '07-before-upgrade'
  Assert-DataPhaseUnchanged $script:SeedEvidence[$script:upgradeScenario.Name] $beforeUpgrade '07-seed-to-before-upgrade' -FileTimes
- $r=Run-Setup candidate $script:upgradeScenario CURRENTUSER '07b-upgrade-168'
- Assert-Fixture ($r.ExitCode -eq 0) '1.6.7 to 1.6.8 upgrade failed'
- $new=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+ $r=Run-Setup candidate $script:upgradeScenario CURRENTUSER '07b-upgrade-169'
+ Assert-Fixture ($r.ExitCode -eq 0) '1.6.7 to 1.6.9 upgrade failed'
+ $new=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.9' $script:Expected.sourceCommit
  $op=Find-Operation $script:upgradeScenario $r.Log 'Committed'
  Assert-Fixture (Same-Tree $script:upgradeData (Get-Tree $script:upgradeScenario.Data)) 'Upgrade changed synthetic user data'
  $script:UpgradeAfterInstallEvidence=Save-DataEvidenceComparison $script:upgradeScenario '07-after-upgrade'
@@ -113,7 +113,7 @@ Invoke-Case '08-runner-owned-exit-boundary' {
  # This exercises production identity scan functions with an owned real --mcp process.
  # It deliberately exits after a real CIM enumeration; it does not force GetOwnerSid
  # to return the original machine's WBEM error, and is not a real-machine reproduction.
- $null=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+ $null=Verify-Installed $script:upgradeScenario CURRENTUSER '1.6.9' $script:Expected.sourceCommit
  $beforeMcp=Save-DataEvidenceComparison $script:upgradeScenario '08-before-mcp'
  Assert-DataPhaseUnchanged $script:UpgradeAfterInstallEvidence $beforeMcp '08-entry' -FileTimes
  $start=[Diagnostics.ProcessStartInfo]::new()

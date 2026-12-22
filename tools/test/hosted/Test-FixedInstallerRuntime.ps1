@@ -11,7 +11,7 @@ function Get-VerifiedHarnessBinding{
  $scriptRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
  if(-not $env:HARNESS_ROOT -or -not $root.Equals($scriptRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Runtime script is outside the reviewed harness checkout'}
  Set-Location -LiteralPath $root
- if($env:GITHUB_REF -cne 'refs/heads/codex/workbench-installer-runtime-ci-47a2866-20261217' -or $env:GITHUB_EVENT_NAME -cne 'push'){throw 'Unexpected harness trigger ref/event'}
+ if($env:GITHUB_REF -cne 'refs/heads/codex/workbench-installer-runtime-1.6.9-20261222' -or $env:GITHUB_EVENT_NAME -cne 'push'){throw 'Unexpected harness trigger ref/event'}
  $sha=$env:REVIEWED_HARNESS_SHA;$tree=$env:REVIEWED_HARNESS_TREE
  if($sha -notmatch '^[0-9a-f]{40}$' -or $tree -notmatch '^[0-9a-f]{40}$' -or $env:HARNESS_SHA -cne $sha -or (Invoke-GitText $root @('rev-parse','HEAD')) -cne $sha -or (Invoke-GitText $root @('rev-parse','HEAD^{tree}')) -cne $tree){throw 'Runtime harness is not the independently reviewed fixed source'}
  if($env:HARNESS_TRIGGER_SHA -notmatch '^[0-9a-f]{40}$' -or -not $env:GITHUB_WORKSPACE){throw 'Trigger source identity missing'}
@@ -46,10 +46,10 @@ $script:TaskRoot=Join-Path $env:RUNNER_TEMP ('workbench-installer-'+$env:GITHUB_
 $script:Output=Join-Path $script:TaskRoot 'output'
 $verifiedInputPath=Join-Path $script:TaskRoot 'inputs.json'
 $verifiedInputs=Get-Content -LiteralPath $verifiedInputPath -Raw -Encoding UTF8|ConvertFrom-Json
-if($verifiedInputs.acquisitionComplete -ne $true -or $verifiedInputs.sourceCommit -cne '35ed82c5fb2bff3e0bdcda65c212716e6daa8846' -or $verifiedInputs.sourceTree -cne '52b5bbf8daa5596d0dc3bafface509e9eb2f24c0' -or $verifiedInputs.harnessSHA -cne $script:ReviewedHarnessSHA -or $verifiedInputs.harnessTree -cne $script:ReviewedHarnessTree -or $verifiedInputs.triggerSHA -cne $script:HarnessBinding.triggerSHA -or $verifiedInputs.triggerTree -cne $script:HarnessBinding.triggerTree -or $verifiedInputs.triggerWorkflowBlob -cne $script:HarnessBinding.triggerWorkflowBlob -or $verifiedInputs.officialReleaseImmutable -isnot [bool] -or -not $verifiedInputs.officialReleaseImmutable -or $verifiedInputs.candidatePortableLayout -cne 'app' -or $verifiedInputs.candidatePortableManifestEntry -cne 'app/files.sha256' -or $verifiedInputs.candidatePortableReleaseEntry -cne 'app/release.json' -or $verifiedInputs.candidatePortableExecutableEntry -cne 'app/TunHotspot.exe' -or $verifiedInputs.previousPortableLayout -cne 'archive-root' -or $verifiedInputs.previousPortableManifestEntry -cne 'files.sha256' -or $verifiedInputs.previousPortableReleaseEntry -cne 'release.json' -or $verifiedInputs.previousPortableExecutableEntry -cne 'TunHotspot.exe'){throw 'Verified inputs not bound to the fixed reviewed harness and two canonical inventory layouts'}
+if($verifiedInputs.acquisitionComplete -ne $true -or $verifiedInputs.sourceCommit -cne 'fb2f5a97b3501be3d1fd4e32510fa8ff0d2c51f8' -or $verifiedInputs.sourceTree -cne '9421b740ef34e72c56b49a36f8d452fe82a16dc5' -or $verifiedInputs.harnessSHA -cne $script:ReviewedHarnessSHA -or $verifiedInputs.harnessTree -cne $script:ReviewedHarnessTree -or $verifiedInputs.triggerSHA -cne $script:HarnessBinding.triggerSHA -or $verifiedInputs.triggerTree -cne $script:HarnessBinding.triggerTree -or $verifiedInputs.triggerWorkflowBlob -cne $script:HarnessBinding.triggerWorkflowBlob -or $verifiedInputs.officialReleaseImmutable -isnot [bool] -or -not $verifiedInputs.officialReleaseImmutable -or $verifiedInputs.candidatePortableLayout -cne 'app' -or $verifiedInputs.candidatePortableManifestEntry -cne 'app/files.sha256' -or $verifiedInputs.candidatePortableReleaseEntry -cne 'app/release.json' -or $verifiedInputs.candidatePortableExecutableEntry -cne 'app/TunHotspot.exe' -or $verifiedInputs.previousPortableLayout -cne 'archive-root' -or $verifiedInputs.previousPortableManifestEntry -cne 'files.sha256' -or $verifiedInputs.previousPortableReleaseEntry -cne 'release.json' -or $verifiedInputs.previousPortableExecutableEntry -cne 'TunHotspot.exe'){throw 'Verified inputs not bound to the fixed reviewed harness and two canonical inventory layouts'}
 $inputHarnessFiles=@($verifiedInputs.harnessSourceFiles);$boundHarnessFiles=@($script:HarnessBinding.files)
-if($inputHarnessFiles.Count -ne 6 -or $boundHarnessFiles.Count -ne 6){throw 'Runtime source inventory must contain six files'}
-foreach($expectedFile in @('.github/workflows/candidate-installer-runtime.yml','tools/test/hosted/Get-FixedInstallerInputs.ps1','tools/test/hosted/Test-FixedInstallerRuntime.ps1','tools/test/hosted/FixedInstaller.Common.ps1','tools/test/hosted/FixedInstaller.Cases.ps1','tools/test/hosted/FixedInstaller.Recovery.ps1')){
+if($inputHarnessFiles.Count -ne 7 -or $boundHarnessFiles.Count -ne 7){throw 'Runtime source inventory must contain seven files'}
+foreach($expectedFile in @('.github/workflows/candidate-installer-runtime.yml','tools/test/hosted/Get-FixedInstallerInputs.ps1','tools/test/hosted/Test-FixedInstallerRuntime.ps1','tools/test/hosted/FixedInstaller.Common.ps1','tools/test/hosted/FixedInstaller.Cases.ps1','tools/test/hosted/FixedInstaller.Recovery.ps1','installer/scripts/Upgrade-Coordinator.ps1')){
  $inputEntry=@($inputHarnessFiles|Where-Object path -CEQ $expectedFile);$boundEntry=@($boundHarnessFiles|Where-Object path -CEQ $expectedFile)
  if($inputEntry.Count -ne 1 -or $boundEntry.Count -ne 1 -or $inputEntry[0].blob -cne $boundEntry[0].blob){throw 'Verified input harness source inventory differs'}
 }
@@ -58,12 +58,12 @@ $script:GuestRoot=Join-Path $script:TaskRoot 'synthetic-installation'
 $script:GuestSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $script:CoordinatorPath=$verifiedInputs.coordinator
 $script:CandidateSetup=$verifiedInputs.candidateInstaller;$script:PreviousSetup=$verifiedInputs.previousInstaller
-$expectedCandidate=[IO.Path]::GetFullPath((Join-Path $script:TaskRoot 'candidate/packages/FeiChuan-Workbench-1.6.8-Setup-x64.exe'))
+$expectedCandidate=[IO.Path]::GetFullPath((Join-Path $script:TaskRoot 'candidate/packages/FeiChuan-Workbench-1.6.9-Setup-x64.exe'))
 $expectedPrevious=[IO.Path]::GetFullPath((Join-Path $script:TaskRoot 'media/previous-setup.exe'))
 if(-not ([IO.Path]::GetFullPath($script:CandidateSetup)).Equals($expectedCandidate,[StringComparison]::OrdinalIgnoreCase) -or
  -not ([IO.Path]::GetFullPath($script:PreviousSetup)).Equals($expectedPrevious,[StringComparison]::OrdinalIgnoreCase) -or
- $verifiedInputs.candidateInstallerBytes -ne 157712522 -or
- $verifiedInputs.candidateInstallerSHA256 -cne 'd5e3cf07ac3fb9a09ec8ab735611f22528501296a593bb9a5a2a948d54a825d7' -or
+ $verifiedInputs.candidateInstallerBytes -ne 157690394 -or
+ $verifiedInputs.candidateInstallerSHA256 -cne '984c58e8dd401ad422ad766818bef191836f2171e3e68e164613f38fd46d61af' -or
  $verifiedInputs.previousInstallerBytes -ne 157707280 -or
  $verifiedInputs.previousInstallerSHA256 -cne '88787e9af5771215436c2fbc15974353a4594822ab2212c16165dc8078b7dd81'){throw 'Installer execution paths or fixed identities differ'}
 $script:InstallerMedia=@(
@@ -72,7 +72,7 @@ $script:InstallerMedia=@(
 $script:Expected=[pscustomobject]@{runId=$verifiedInputs.runId;sourceCommit=$verifiedInputs.sourceCommit;sourceTree=$verifiedInputs.sourceTree;triggerSHA=$verifiedInputs.triggerSHA;triggerTree=$verifiedInputs.triggerTree;triggerWorkflowBlob=$verifiedInputs.triggerWorkflowBlob;harnessSHA=$verifiedInputs.harnessSHA;harnessTree=$verifiedInputs.harnessTree;harnessSourceFiles=$verifiedInputs.harnessSourceFiles;previous=@{sourceCommit=$verifiedInputs.originalPublishedSource};coordinator=@{sha256=$verifiedInputs.coordinatorSHA256}}
 $script:Cases=[Collections.Generic.List[object]]::new()
 $script:ExpectedCases=@('01-current-user-clean','02-same-version-shortcut-ownership','03-current-user-uninstall-data',
- '04-all-users-clean','05-all-users-uninstall-data','06-renamed-unrelated-executable-refused','07-formal-167-to-candidate-168',
+ '04-all-users-clean','05-all-users-uninstall-data','06-renamed-unrelated-executable-refused','07-formal-167-to-candidate-169',
  '08-runner-owned-exit-boundary','09-upgrade-uninstall-data','10-commit-failure-auto-rollback','11-packaged-recover-positive','12-packaged-recover-conflict-refused')
 $script:TrustedInventories=@{};$script:ScenarioInventory=@{}
 $script:BackupRoots=@((Join-Path $env:ProgramData ('TunHotspot\Installer\'+$script:GuestSid+'\operations')),(Join-Path $env:LOCALAPPDATA 'FeiChuanToolboxInstaller\operations'))
@@ -87,13 +87,13 @@ try{
  Guard
  Assert-Fixture (@($verifiedInputs.trustedInventories).Count -eq 2) 'Both independent version inventories required'
  foreach($definition in $verifiedInputs.trustedInventories){
-  Assert-Fixture ($definition.Version -cin @('1.6.7','1.6.8') -and -not $script:TrustedInventories.ContainsKey($definition.Version)) 'Unexpected/duplicate trusted inventory'
-  $expectedSource=if($definition.Version -eq '1.6.8'){$script:Expected.sourceCommit}else{$script:Expected.previous.sourceCommit}
-  $expectedRoot=if($definition.Version -eq '1.6.8'){Join-Path $script:TaskRoot 'candidate/app'}else{Join-Path $script:TaskRoot 'media/previous-portable'}
+  Assert-Fixture ($definition.Version -cin @('1.6.7','1.6.9') -and -not $script:TrustedInventories.ContainsKey($definition.Version)) 'Unexpected/duplicate trusted inventory'
+  $expectedSource=if($definition.Version -eq '1.6.9'){$script:Expected.sourceCommit}else{$script:Expected.previous.sourceCommit}
+  $expectedRoot=if($definition.Version -eq '1.6.9'){Join-Path $script:TaskRoot 'candidate/app'}else{Join-Path $script:TaskRoot 'media/previous-portable'}
   $full=[IO.Path]::GetFullPath($definition.Root)
   Assert-Fixture ($definition.Source -ceq $expectedSource -and $definition.Count -eq 730) 'Trusted inventory version/source differs'
-  if($definition.Version -eq '1.6.8'){
-   Assert-Fixture ($full.Equals([IO.Path]::GetFullPath($expectedRoot),[StringComparison]::OrdinalIgnoreCase) -and $definition.Layout -ceq 'app' -and $definition.AppRootEntry -ceq 'app' -and $definition.ManifestEntry -ceq 'app/files.sha256' -and $definition.ReleaseEntry -ceq 'app/release.json' -and $definition.ExecutableEntry -ceq 'app/TunHotspot.exe' -and $definition.ManifestSHA256 -ceq '0fe2e81a3bdce1007eb240b28673e79ed5dd08044dcee549a6bb8101a569263b' -and $definition.ArchiveSHA256 -ceq '69fe1acf23df04489eae88809b3c1ca335bc201c1ab7909455f9aa08aeb65e58') 'Candidate inventory origin or layout differs'
+  if($definition.Version -eq '1.6.9'){
+   Assert-Fixture ($full.Equals([IO.Path]::GetFullPath($expectedRoot),[StringComparison]::OrdinalIgnoreCase) -and $definition.Layout -ceq 'app' -and $definition.AppRootEntry -ceq 'app' -and $definition.ManifestEntry -ceq 'app/files.sha256' -and $definition.ReleaseEntry -ceq 'app/release.json' -and $definition.ExecutableEntry -ceq 'app/TunHotspot.exe' -and $definition.ManifestSHA256 -ceq 'dbc571ef47bac94e3d67fd72922bf67d982ef5b9a6c9fb84c1ec24f361788f0b' -and $definition.ArchiveSHA256 -ceq '90502da298615fada8c8caa07bc287b977a5c6afe34fdb016163d4aa00cdad3b') 'Candidate inventory origin or layout differs'
   }else{
    Assert-Fixture ($full.Equals([IO.Path]::GetFullPath($expectedRoot),[StringComparison]::OrdinalIgnoreCase) -and $definition.Layout -ceq 'archive-root' -and $definition.AppRootEntry -ceq '.' -and $definition.ManifestEntry -ceq 'files.sha256' -and $definition.ReleaseEntry -ceq 'release.json' -and $definition.ExecutableEntry -ceq 'TunHotspot.exe') 'Previous inventory origin or layout differs'
    Assert-Fixture ($definition.ArchiveSHA256 -ceq '5f7ad8d5d653c1074eed5c124d826a25eb34b30e9d026738aee9019647be3c91') 'Previous inventory origin differs'

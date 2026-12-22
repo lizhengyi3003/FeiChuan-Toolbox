@@ -479,7 +479,7 @@ function Get-DataDiagnosticSummary($scenario,$scan){
    }else{
     $summary.DiagnosticJsonRecords++;$launch=$value.Operation -is [string] -and $value.Operation -ceq 'launch-started';$version=$value.Version
    }
-   if($launch){$summary.LaunchStartedRecords++;if($version -is [string] -and $version -cmatch '^1\.6\.[78](?:\+[a-f0-9]{40})?$'){$summary.KnownVersionLaunchRecords++}}
+   if($launch){$summary.LaunchStartedRecords++;if($version -is [string] -and $version -cmatch '^1\.6\.(?:7|9)(?:\+[a-f0-9]{40})?$'){$summary.KnownVersionLaunchRecords++}}
   }
  }
  return $summary

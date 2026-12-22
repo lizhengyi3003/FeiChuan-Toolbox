@@ -59,7 +59,7 @@ Invoke-Case '11-packaged-recover-positive' {
  $originalPointer=Join-Path $scenario.App ('user-data-'+$script:GuestSid+'.path');$originalPointerHash=(Get-FileHash -LiteralPath $originalPointer).Hash
  $r=Run-Setup candidate $scenario CURRENTUSER '11b-manual-upgrade'
  Assert-Fixture ($r.ExitCode -eq 0) 'Manual restore setup upgrade failed'
- $null=Verify-Installed $scenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+ $null=Verify-Installed $scenario CURRENTUSER '1.6.9' $script:Expected.sourceCommit
  $operation=Find-Operation $scenario $r.Log 'Committed'
  Assert-Fixture ($operation.BackupFilesVerified -ge 730) 'Insufficient verified backup records'
  $copied=Join-Path $scenario.Root 'Recover.from-packaged-installer.ps1'
@@ -90,7 +90,7 @@ Invoke-Case '12-packaged-recover-conflict-refused' {
  $data=Seed-Data $scenario
  $r=Run-Setup candidate $scenario CURRENTUSER '12b-conflict-upgrade'
  Assert-Fixture ($r.ExitCode -eq 0) 'Conflict setup upgrade failed'
- $null=Verify-Installed $scenario CURRENTUSER '1.6.8' $script:Expected.sourceCommit
+ $null=Verify-Installed $scenario CURRENTUSER '1.6.9' $script:Expected.sourceCommit
  $operation=Find-Operation $scenario $r.Log 'Committed'
  $file=Assert-Under $scenario.App (Join-Path $scenario.App 'release.json')
  [IO.File]::AppendAllText($file,([Environment]::NewLine+' '),[Text.UTF8Encoding]::new($false))

@@ -30,6 +30,7 @@ $preparedByThisCall=$false
 $code=0
 $message=''
 $result=[ordered]@{Success=$false;Action=$Action;OwnerSid=$sid;Elevated=$elevated;Operation='';Message=''}
+$script:ownedProcessPass=0
 
 if ($Action -ne 'Identity') {
 Add-Type -TypeDefinition @'
@@ -201,15 +202,19 @@ function Signal-OwnedExit([int]$processId,[long]$started) {
  }catch [Threading.WaitHandleCannotBeOpenedException]{return $false}
 }
 function Owned-Processes {
+ $script:ownedProcessPass++
+ $ownedPass=$script:ownedProcessPass
  $allowed=@((Join-Path $Target 'TunHotspot.exe'),(Join-Path $Target 'Engine\TunHotspot.Engine.exe'))
  # A transient exit invalidates the whole snapshot, never just its owner check.
  for($scan=1;$scan -le 3;$scan++){
-  $found=@();$returned=$false;$raced=$false;$step='enumerate';$processId=0
+  $found=@();$returned=$false;$raced=$false;$step='enumerate';$processId=0;$candidateIndex=0
   try{
    foreach($candidate in Get-CimInstance Win32_Process -Filter "Name='TunHotspot.exe' OR Name='TunHotspot.Engine.exe'"){
+    $candidateIndex++
     $processId=[int]$candidate.ProcessId
+    $candidateName=if(([string]$candidate.Name).Equals('TunHotspot.exe',[StringComparison]::OrdinalIgnoreCase)){'TunHotspot.exe'}elseif(([string]$candidate.Name).Equals('TunHotspot.Engine.exe',[StringComparison]::OrdinalIgnoreCase)){'TunHotspot.Engine.exe'}else{'other'}
     if($candidate.ExecutablePath -and $allowed -notcontains $candidate.ExecutablePath){continue}
-    $process=$null;$retained=$false;$step='open'
+    $process=$null;$retained=$false;$identityStable=$false;$step='open'
     try{
      $process=Open-OwnedProcess $processId
      if(-not $process){$raced=$true;break}
@@ -222,6 +227,7 @@ function Owned-Processes {
         [Math]::Abs(($process.get_StartTime().ToUniversalTime()-$candidate.CreationDate.ToUniversalTime()).TotalSeconds) -gt 0.01){
       throw '进程路径或启动时间在检查期间变化（可能复用 PID），已停止；必须重新核对账户和身份。'
      }
+     $identityStable=$true
      $step='owner'
      $owner=Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid
      if($owner.ReturnValue -ne 0){throw ('进程所有者查询返回非零状态（ReturnValue={0}），已停止。' -f $owner.ReturnValue)}
@@ -235,6 +241,8 @@ function Owned-Processes {
       elseif($arguments.Length -eq 4 -and $arguments[1] -eq '--hotspot-worker'){$role='热点状态工作进程'}
       else{throw '工具箱正在执行其他任务，请等待完成后重试。'}
      }
+     $roleCode=switch($role){'界面'{'ui'}'Codex 分析桥接'{'codex-mcp'}'热点状态工作进程'{'hotspot-worker'}default{'other-task'}}
+     Write-Host ('INSTALL_STAGE:owned-candidate pass={0} scan={1}/3 candidate={2} PID={3} name={4} role={5} starttime=stable outcome=owner-verified' -f $ownedPass,$scan,$candidateIndex,$processId,$candidateName,$roleCode)
      $found+=@{Process=$process;Role=$role;Started=$process.get_StartTime().ToUniversalTime().Ticks}
      $retained=$true
     }catch{
@@ -252,17 +260,21 @@ function Owned-Processes {
       try{$confirmedExit=$process.get_HasExited()}
       catch{throw ((Process-CheckMessage $step $processId $originalError)+' 无法确认进程退出：'+(Process-CheckException $_).Message)}
      }
+      if($missingOwner){
+       $exitLabel=if($confirmedExit){'owner-notfound-exited'}else{'owner-notfound-live'}
+       $startLabel=if($identityStable){'stable'}else{'unverified'}
+       Write-Host ('INSTALL_STAGE:owner-race pass={0} scan={1}/3 candidate={2} PID={3} name={4} role=unresolved starttime={5} outcome={6} WBEM=0x80041002' -f $ownedPass,$scan,$candidateIndex,$processId,$candidateName,$startLabel,$exitLabel)
+      }
      if($confirmedExit){
       $raced=$true
-      Write-Host ('INSTALL_STAGE:process-rescan scan={0}/3 step={1} PID={2} HRESULT=0x{3:X8}{4}' -f
-       $scan,$step,$processId,$exception.HResult,$(if($missingOwner){' WBEM=0x80041002 exited=true'}else{' exited=true'}))
+       Write-Host ('INSTALL_STAGE:process-rescan pass={0} scan={1}/3 candidate={2} step={3} name={4} PID={5} starttime={6} outcome=exit-confirmed HRESULT=0x{7:X8}' -f $ownedPass,$scan,$candidateIndex,$step,$candidateName,$processId,$(if($identityStable){'stable'}else{'unverified'}),$exception.HResult)
       break
      }
      throw
     }finally{if($process -and -not $retained){$process.Dispose()}}
    }
    if(-not $raced){$returned=$true;return $found}
-   Write-Host ('INSTALL_STAGE:process-rescan scan={0}/3 step={1} PID={2} confirmed-exit; discard-snapshot' -f $scan,$step,$processId)
+   Write-Host ('INSTALL_STAGE:process-rescan pass={0} scan={1}/3 candidate={2} step={3} name={4} PID={5} starttime={6} outcome=snapshot-discarded' -f $ownedPass,$scan,$candidateIndex,$step,$candidateName,$processId,$(if($identityStable){'stable'}else{'unverified'}))
   }catch{throw (Process-CheckMessage $step $processId $_)}
   finally{if(-not $returned){foreach($entry in $found){$entry.Process.Dispose()}}}
  }
@@ -281,7 +293,7 @@ function Close-Owned {
     continue
    }
   if(-not $AllowExit){foreach($entry in $processes){$entry.Process.Dispose()};throw '本软件仍在运行。静默安装需要显式 /CLOSEOWNAPPS=1；交互安装在准备页确认自动退出。'}
-  if(++$attempts -gt 3){foreach($entry in $processes){$entry.Process.Dispose()};throw '工具箱进程反复被重新拉起；尚未替换文件，请暂时断开其 Codex MCP 连接后重试。'}
+  if(++$attempts -gt 3){foreach($entry in $processes){$entry.Process.Dispose()};throw '工具箱相关进程在 3 次退出请求后仍未稳定退出；尚未备份或替换程序。请确认本软件及其工作进程均已完全退出后重试。'}
   # Let the UI drain its work and close the owned hotspot worker first.
   try{foreach($entry in ($processes | Sort-Object { if($_.Role -eq '界面'){0}else{1} })){
    $process=$entry.Process

@@ -1,12 +1,12 @@
 name: Fixed candidate installer runtime (nonofficial)
 on:
   push:
-    branches: ['codex/workbench-installer-runtime-ci-47a2866-20261217']
+    branches: ['codex/workbench-installer-runtime-1.6.9-20261222']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: fixed-installer-runtime-47a2866
+  group: fixed-installer-runtime-1-6-9-20261222
   cancel-in-progress: false
 defaults:
   run:
@@ -14,7 +14,7 @@ defaults:
 jobs:
   installer:
     name: Hosted Windows synthetic installer verification
-    if: github.repository == 'lizhengyi3003/FeiChuan-Toolbox' && github.ref == 'refs/heads/codex/workbench-installer-runtime-ci-47a2866-20261217'
+    if: github.repository == 'lizhengyi3003/FeiChuan-Toolbox' && github.ref == 'refs/heads/codex/workbench-installer-runtime-1.6.9-20261222'
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -61,7 +61,7 @@ jobs:
           $triggerWorkflowActual = Git-Text $triggerRoot @('hash-object', ('--path=' + $triggerWorkflow), (Join-Path $triggerRoot $triggerWorkflow))
           if ($triggerTree -notmatch '^[0-9a-f]{40}$' -or $triggerWorkflowBlob -notmatch '^[0-9a-f]{40}$' -or $triggerWorkflowActual -cne $triggerWorkflowBlob) { throw 'Trigger workflow identity differs.' }
           if ((Git-Text $harnessRoot @('rev-parse', 'HEAD')) -cne $env:REVIEWED_HARNESS_SHA -or (Git-Text $harnessRoot @('rev-parse', 'HEAD^{tree}')) -cne $env:REVIEWED_HARNESS_TREE) { throw 'Reviewed harness checkout identity differs.' }
-          $sourceFiles = @('.github/workflows/candidate-installer-runtime.yml', 'tools/test/hosted/Get-FixedInstallerInputs.ps1', 'tools/test/hosted/Test-FixedInstallerRuntime.ps1', 'tools/test/hosted/FixedInstaller.Common.ps1', 'tools/test/hosted/FixedInstaller.Cases.ps1', 'tools/test/hosted/FixedInstaller.Recovery.ps1')
+          $sourceFiles = @('.github/workflows/candidate-installer-runtime.yml', 'tools/test/hosted/Get-FixedInstallerInputs.ps1', 'tools/test/hosted/Test-FixedInstallerRuntime.ps1', 'tools/test/hosted/FixedInstaller.Common.ps1', 'tools/test/hosted/FixedInstaller.Cases.ps1', 'tools/test/hosted/FixedInstaller.Recovery.ps1', 'installer/scripts/Upgrade-Coordinator.ps1')
           $fileRecords = @(
             foreach ($path in $sourceFiles) {
               $blob = Git-Text $harnessRoot @('rev-parse', ($env:REVIEWED_HARNESS_SHA + ':' + $path))
@@ -103,7 +103,7 @@ jobs:
         if: always() && runner.environment == 'github-hosted'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # existing repository pin, v4.6.2
         with:
-          name: nonofficial-installer-runtime-47a2866-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: nonofficial-installer-runtime-1.6.9-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/workbench-installer-${{ github.run_id }}-${{ github.run_attempt }}/output/
           if-no-files-found: error
           include-hidden-files: false
