@@ -17,7 +17,7 @@ env:
 jobs:
   candidate:
     name: Build nonofficial candidate
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/workbench-installer-race-1.6.9-20261222'
+    if: github.ref == 'refs/heads/codex/workbench-installer-race-1.6.9-20261222'
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
