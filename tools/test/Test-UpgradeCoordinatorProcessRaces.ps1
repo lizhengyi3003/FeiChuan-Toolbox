@@ -189,6 +189,9 @@ try{
  foreach($caseName in $cases){$result=& $module {param($caseName) Verify-Case $caseName} $caseName;$results.Add($result)}
 }finally{Remove-Module -ModuleInfo $module -Force -ErrorAction SilentlyContinue}
 $repositoryRoot=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+# Fixed 1.6.7 coordinator 429abb37463c13ea8292d45be0bcc3d89cc2f674, blob d3fbea940f1e84787a75736a626612b11b06df4a.
+# Read-State UTF-8 with LF line endings, SHA-256 2cd1a5c3c8ee353827c7fdfa560731bae015ade6bc9000f360ee2ef8d934c41a.
+# Keep this exact AST fixture in-tree so shallow CI checkouts need no historical Git fetch.
 $legacyReadStateSource=@'
 function Read-State([string]$path){
  $script:Operation=Full $path;No-Links $Operation
@@ -252,6 +255,9 @@ $closingModule=New-Module -Name ('UpgradeClosing_'+[guid]::NewGuid().ToString('N
 $closingCases=@('empty','new-install','file-change','registry-change','prepared')
 $closingResults=[Collections.Generic.List[object]]::new()
 try{foreach($caseName in $closingCases){$closingResults.Add((& $closingModule {param($n) Run-ClosingCase $n} $caseName))}}finally{Remove-Module -ModuleInfo $closingModule -Force -ErrorAction SilentlyContinue}
+$legacyHashAlgorithm=[Security.Cryptography.SHA256]::Create()
+try{$legacyFixtureSha=([BitConverter]::ToString($legacyHashAlgorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes(($legacyReadStateSource -replace "`r`n","`n"))))).Replace('-','').ToLowerInvariant()}finally{$legacyHashAlgorithm.Dispose()}
+if($legacyFixtureSha -ne '2cd1a5c3c8ee353827c7fdfa560731bae015ade6bc9000f360ee2ef8d934c41a'){throw 'Fixed 1.6.7 Read-State fixture has drifted.'}
 $oldTokens=$null;$oldErrors=$null;$oldAst=[Management.Automation.Language.Parser]::ParseInput($legacyReadStateSource,[ref]$oldTokens,[ref]$oldErrors)
 if($oldErrors.Count){throw ('Fixed 1.6.7 coordinator parse error: '+$oldErrors[0].Message)}
 $oldStateNode=@($oldAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-State'},$true))
