@@ -1,6 +1,6 @@
 # 飞船工作台 · FeiChuan Workbench
 
-当前版本 **1.6.8** · Windows 11 x64 · WinUI 3 / .NET 10
+当前版本 **1.6.9** · Windows 11 x64 · WinUI 3 / .NET 10
 
 [![CI](https://github.com/lizhengyi3003/FeiChuan-Toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/lizhengyi3003/FeiChuan-Toolbox/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/lizhengyi3003/FeiChuan-Toolbox)](https://github.com/lizhengyi3003/FeiChuan-Toolbox/releases/latest)
@@ -23,7 +23,7 @@ FeiChuan Workbench is a Windows 11 application for startup inspection and guarde
 
 1.6.7 起安装包名称使用 `FeiChuan-Workbench`。旧版安装身份、`TunHotspot.exe` 和已选数据目录保留；下载新安装器后可升级原安装。仓库与包管理器机器标识保持兼容。构建输出的预览、审核与清理见 [发布清理指南](docs/guides/发布清理.md)。
 
-1.6.8 修复安装准备时的进程查询退出竞态，并改进配置首次检查、所选模板字段的差异与恢复、监测持久化和热点重连取消。存储保留预算用于控制载荷增长，不保证旧数据库物理文件立即缩小；未知旧备份和唯一有效恢复点应保留。普通程序安装不会自动更新或重启机器采集服务，服务升级须另行预览、授权与核验。
+1.6.9 改进安装准备阶段的进程退出竞态日志与提示：已确认退出的候选触发整批快照丢弃和有限重扫；活动进程、身份不明、拒绝访问或退出状态无法确认时仍在备份和替换前停止。诊断使用受控角色标记，不写完整路径、SID 或命令行，也不把失败预设为由 MCP 引起。1.6.8 的配置首次检查、所选模板差异与恢复、监测持久化、热点重连取消和逻辑存储预算保持不变；旧数据库物理文件不保证立即缩小，未知备份和唯一有效恢复点应保留。普通程序安装仍不会自动更新或重启机器采集服务。
 
 ## 功能与边界
 

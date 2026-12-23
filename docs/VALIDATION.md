@@ -1,7 +1,20 @@
 # 当前验收
 
-当前产品版本：**1.6.8**。正式交付身份以 GitHub Release 对应标签和包内 release.json 为准；下文有日期的旧版验证记录不作为 1.6.8 已通过的证据。
+当前产品版本：**1.6.9**。正式交付身份以 GitHub Release 对应标签和包内 release.json 为准；版本号和源码检查均不代表已正式发布、安装或通过现场验收。
 
+## 1.6.9 源码与测试状态（尚未正式发布）
+
+- 固定安装器修订 `c6d4f64810c31d3c6f4b807ac75d4efe3b82b4e6` 已独立审查；在 Windows PowerShell 5.1 和 PowerShell 7 的 30 项内存夹具中，GetOwnerSid NotFound 且原句柄确认退出会丢弃整批快照并有限重扫，活动候选、拒绝访问、身份变化及退出状态未知仍失败关闭。
+
+- 该修订增加脱敏 pass/scan/候选角色与退出诊断，并将错误提示改为中性文案；它未改变安装放行条件，不能据此声称 1.6.8 的现场 Prepare 失败已解决。原现场记录以 exit 20 停在备份前；不把截图作为另一次安装，也不重试该旧包。
+
+- 精确提交 `fb2f5a97b3501be3d1fd4e32510fa8ff0d2c51f8` 的产品 push CI `50951981348`、PR CI `50952249235` 和 GitHub Candidate `50951981496` 均成功。Candidate 来源树为 `9421b740ef34e72c56b49a36f8d452fe82a16dc5`；artifact `17502184987` 大小 744,093,706 B，SHA-256 `90502da298615fada8c8caa07bc287b977a5c6afe34fdb016163d4aa00cdad3b`。此前本机完整 `test.ps1` 因 `.build/dotnet-home` 的 `UnauthorizedAccessException` 未能启动功能 runner；没有修改 ACL 或绕过该限制。
+
+- GitHub-hosted runtime `50962497301` attempt 1 对上述候选完成 12/12 合成安装/恢复案例，报告 `PASS_HOSTED_INSTALLER_SCOPED`。运行环境是 Windows Server 2025、联网且提升权限；它不是断网 Windows Sandbox、普通权限、Win11 或 UI 视觉验收。自动回滚比较通过；手动恢复按已审 harness 检查点核收，不表示另行独立比较了完整应用和注册表快照。套件明确 `ReleaseGateSatisfied=false`。
+
+- runtime 的伴随 harness CI `50962497356` 失败，诊断为旧测试夹具仍期望旧错误文案；失败原样保留，未重跑或改写为通过。Candidate 与产品 CI 是独立成功结果。
+
+- 该托管运行没有复现原现场 `GetOwnerSid` WMI `0x80041002` Prepare 故障。1.6.9 改善有界退出竞态诊断与提示，但未改变安装放行条件；不得据此声称现场故障已修复。适当隔离/断网 Sandbox 验收仍未通过，正式发布门保持未满足。
 ## 1.6.8 整合与验收边界
 
 - 本轮整合配置预览/恢复、逻辑存储保留、监测缺口持久化、热点退避取消及安装器竞态修复。源码核验、定向测试、候选构建和真实运行验收分别记录；整合版本号不等于已经正式发布或现场安装。

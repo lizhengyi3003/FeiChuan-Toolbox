@@ -1,7 +1,7 @@
 name: Candidate packages
 on:
   push:
-    branches: ['codex/workbench-release-integration-1.6.8-20261216']
+    branches: ['codex/workbench-installer-race-1.6.9-20261222']
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,7 +17,7 @@ env:
 jobs:
   candidate:
     name: Build nonofficial candidate
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/workbench-release-integration-1.6.8-20261216'
+    if: github.ref == 'refs/heads/codex/workbench-installer-race-1.6.9-20261222'
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
