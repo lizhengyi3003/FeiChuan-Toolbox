@@ -1,4 +1,4 @@
-﻿param()
+﻿param([switch]$ClosingOnly)
 $ErrorActionPreference='Stop'
 $coordinator=Join-Path $PSScriptRoot '..\..\installer\scripts\Upgrade-Coordinator.ps1'
 $tokens=$null;$parseErrors=$null
@@ -10,7 +10,7 @@ $definitions=@(foreach($name in $names){
  if($matches.Count -ne 1){throw ('Expected one production function: '+$name)}
  $matches[0].Extent.Text
 }) -join [Environment]::NewLine
-# Compile only memory fixtures. Never load the coordinator's action/identity/file-writing body.
+# The process cases use in-memory handles. The recovery suite below uses a private temporary tree.
 if(-not ('UpgradeRaceFixtureProcess' -as [type])){
  Add-Type -TypeDefinition @'
 using System;
@@ -31,6 +31,17 @@ public sealed class UpgradeRaceFixtureProcess : IDisposable {
 }
 public static class ToolboxUpgradeNative {
  public static int UiRequests;
+ public static string FixtureRoot;
+ static void Check(string path) {
+  if (String.IsNullOrEmpty(FixtureRoot) || !System.IO.Path.GetFullPath(path).StartsWith(FixtureRoot, StringComparison.OrdinalIgnoreCase))
+   throw new InvalidOperationException("Outside synthetic installation");
+ }
+ public static int Access(string path,bool directory) { Check(path); return 0; }
+ public static void Replace(string source,string destination) {
+  Check(source); Check(destination);
+  if (System.IO.File.Exists(destination)) System.IO.File.Replace(source,destination,null);
+  else System.IO.File.Move(source,destination);
+ }
  public static string[] Args(string command) { return command.Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries); }
  public static void RequestUiExit(int pid) { UiRequests++; }
 }
@@ -186,9 +197,10 @@ $cases=@('empty','close-empty','valid-ui','allowed-mcp','allowed-hotspot','other
  'other-owner','empty-owner','owner-status','unknown-path','changed-path','pid-reuse','unsupported-worker','batch-denied',
  'scan-budget','restart-budget','poll-budget')
 try{
- foreach($caseName in $cases){$result=& $module {param($caseName) Verify-Case $caseName} $caseName;$results.Add($result)}
+ if(-not $ClosingOnly){
+  foreach($caseName in $cases){$result=& $module {param($caseName) Verify-Case $caseName} $caseName;$results.Add($result)}
+ }
 }finally{Remove-Module -ModuleInfo $module -Force -ErrorAction SilentlyContinue}
-$repositoryRoot=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 # Fixed 1.6.7 coordinator 429abb37463c13ea8292d45be0bcc3d89cc2f674, blob d3fbea940f1e84787a75736a626612b11b06df4a.
 # Read-State UTF-8 with LF line endings, SHA-256 2cd1a5c3c8ee353827c7fdfa560731bae015ade6bc9000f360ee2ef8d934c41a.
 # Keep this exact AST fixture in-tree so shallow CI checkouts need no historical Git fetch.
@@ -205,68 +217,427 @@ function Read-State([string]$path){
  foreach($file in $state.Files){[void](Child $Target $file.Relative);[void](Child (Join-Path $Operation 'files') $file.Relative)}
 }
 '@
-$closingNames=@('Full','No-Links','Child','Check-Target','Test-VerifiedGateOnlyTarget','Private-Directory','Save-Json','Snapshot-Text','Registry-Snapshot','Assert-RegistrationUnchanged','Install-TreeSnapshot','Tree-SnapshotText','New-ClosingRecord','Read-ClosingRecord','Verify-ClosingGate','Write-InstallGate','Assert-ClosingSnapshot','Verify-PreparedBackups','Save-PreparedState','Read-State','Read-Operation','Verify-StateGate','Clear-Gate')
-$closingDefinitions=@(foreach($name in $closingNames){
- $matches=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true))
- if($matches.Count -ne 1){throw ('Expected one production closing function: '+$name)}
- $matches[0].Extent.Text
-}) -join [Environment]::NewLine
-$closingModule=New-Module -Name ('UpgradeClosing_'+[guid]::NewGuid().ToString('N')) -ArgumentList $closingDefinitions -ScriptBlock {
- param($definitions)
- . ([scriptblock]::Create($definitions))
- function Assert($condition,[string]$message){if(-not $condition){throw $message}}
- function No-Links([string]$path){}
- function Private-Directory([string]$path){if(-not (Test-Path -LiteralPath $path)){[IO.Directory]::CreateDirectory($path)|Out-Null}}
- function Full([string]$path){[IO.Path]::GetFullPath($path).TrimEnd('\')}
- function Child([string]$base,[string]$relative){if([IO.Path]::IsPathRooted($relative)){throw 'Synthetic absolute child.'};return (Full (Join-Path $base $relative))}
- function Save-Json([string]$path,$value){$parent=Split-Path -Parent $path;if(-not(Test-Path -LiteralPath $parent)){[IO.Directory]::CreateDirectory($parent)|Out-Null};[IO.File]::WriteAllText($path,($value|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))}
- function Registry-Snapshot([bool]$machine){return [ordered]@{Exists=[bool]$script:registry.Exists;Values=@($script:registry.Values | ForEach-Object {[ordered]@{Name=$_.Name;Kind=$_.Kind;Data=$_.Data}})}}
- function Registry-Restore($snapshot,[bool]$machine){$script:registry=$snapshot;$script:registryWrites++}
- function Check-Target([string]$path,[bool]$recorded=$false){return (Full $path)}
- function Clear-Gate{$gate=Join-Path $script:Target '.toolbox-installing.json';if(Test-Path -LiteralPath $gate){[IO.File]::Delete($gate);$script:gateClears++}}
- function Run-ClosingCase([string]$caseName){
-  $root=Join-Path $env:TEMP ('tunhotspot-closing-fixture-'+[guid]::NewGuid().ToString('N'));$script:Target=Join-Path $root 'Target';$script:operationRoot=Join-Path $root 'Operations';$script:Operation=Join-Path $script:operationRoot ([guid]::NewGuid().ToString('N'));$script:DataDirectory=Join-Path $root 'Data';$script:sid='S-1-5-21-100-100-100-1001';$script:elevated=$false;$script:AdminInstallMode=$false;$script:state=$null;$script:closingRecord=$null;$script:gateClears=0;$script:registryWrites=0;$script:registry=[ordered]@{Exists=$true;Values=@([ordered]@{Name='DisplayVersion';Kind=1;Data='1.6.9'})}
-  [IO.Directory]::CreateDirectory($script:Target)|Out-Null;[IO.Directory]::CreateDirectory($script:operationRoot)|Out-Null;[IO.Directory]::CreateDirectory($script:Operation)|Out-Null
-  if($caseName -in @('file-change','prepared','new-install')){[IO.File]::WriteAllText((Join-Path $script:Target 'TunHotspot.exe'),'seed',[Text.UTF8Encoding]::new($false))}
-  $registration=Registry-Snapshot $false;$record=New-ClosingRecord $script:Target $script:DataDirectory @() $registration $null 321 123456789
-  Save-Json (Join-Path $script:Operation 'closing.json') $record;Write-InstallGate (Join-Path $script:Target '.toolbox-installing.json') $script:Operation 321 123456789
-  $read=Read-ClosingRecord $script:Operation
-  if($caseName -eq 'empty'){
-   Assert ($null -ne $read.ClosingSnapshot -and @($read.ClosingSnapshot).Count -eq 0) 'A valid empty ClosingSnapshot was lost during JSON roundtrip.'
-   Assert-ClosingSnapshot $read
-   Assert (Check-Target $script:Target).Equals((Full $script:Target),[StringComparison]::OrdinalIgnoreCase) 'Gate-only new target was not accepted with its verified Closing record.'
-  }elseif($caseName -eq 'new-install'){
-   Assert (@(Install-TreeSnapshot).Count -eq 1) 'Seeded synthetic target was not captured.'
-   [IO.File]::Delete((Join-Path $script:Target 'TunHotspot.exe'));$failed=$false;try{Assert-ClosingSnapshot $read}catch{$failed=$true};Assert $failed 'Removed seed executable was accepted during Closing.';Assert (Test-Path -LiteralPath (Join-Path $script:Target '.toolbox-installing.json')) 'Gate was cleared after a new-install target mutation.'
-  }elseif($caseName -eq 'file-change'){
-   [IO.File]::WriteAllText((Join-Path $script:Target 'TunHotspot.exe'),'changed',[Text.UTF8Encoding]::new($false));$failed=$false;try{Assert-ClosingSnapshot $read}catch{$failed=$true};Assert $failed 'File mutation was accepted while Closing.';Assert (Test-Path -LiteralPath (Join-Path $script:Target '.toolbox-installing.json')) 'Gate was cleared after file mutation.'
-  }elseif($caseName -eq 'registry-change'){
-   $script:registry.Values[0].Data='1.6.9-mutated';$failed=$false;try{Assert-ClosingSnapshot $read}catch{$failed=$true};Assert $failed 'Registry mutation was accepted while Closing.'
-  }elseif($caseName -eq 'prepared'){
-   $backup=Join-Path $script:Operation 'files\TunHotspot.exe';[IO.Directory]::CreateDirectory((Split-Path -Parent $backup))|Out-Null;Copy-Item -LiteralPath (Join-Path $script:Target 'TunHotspot.exe') -Destination $backup
-   $candidate=[ordered]@{Schema=1;AdminInstallMode=$false;PreviousUserRegistration=$null;OwnerSid=$script:sid;Machine=$env:COMPUTERNAME;Elevated=$false;Target=$script:Target;DataDirectory=$script:DataDirectory;Phase='Prepared';Message='';Files=@(@{Relative='TunHotspot.exe';Existed=$true;Hash=(Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant()});Payload=@();Registration=$registration;Created='2026-12-22T00:00:00Z'}
-   $saved=Save-PreparedState $candidate $read;Assert ($saved.Phase -eq 'Prepared') 'Prepared state did not roundtrip.';Assert (Test-Path -LiteralPath (Join-Path $script:Operation 'state.json')) 'Prepared state file missing.'
-  }
-  Remove-Item -LiteralPath $root -Recurse -Force
-  return [pscustomobject]@{Case=$caseName;Success=$true;GateClears=$script:gateClears;RegistryWrites=$script:registryWrites}
+# Same pinned blob, contiguous Clear-Gate and Restore-Operation definitions (lines 287-329).
+$legacyRestoreSource=@'
+function Clear-Gate {
+ $gate=Join-Path $Target '.toolbox-installing.json'
+ if(Test-Path -LiteralPath $gate){
+  $record=Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
+  if($record.Operation -ne $Operation){throw '安装锁属于另一操作，未删除。'}
+  [IO.File]::Delete($gate)
  }
- Export-ModuleMember -Function Run-ClosingCase
 }
-$closingCases=@('empty','new-install','file-change','registry-change','prepared')
+function Restore-Operation {
+ if($state.Phase -eq 'Committed'){
+  foreach($file in $state.Payload){$path=Child $Target $file.Relative;if(-not(Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() -ne $file.Hash){throw '程序在本次安装后已变化，拒绝用旧备份覆盖；请保留记录并重新核查。'}}
+ }else{
+  $gate=Join-Path $Target '.toolbox-installing.json'
+  if(-not(Test-Path -LiteralPath $gate) -or (Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json).Operation -ne $Operation){throw '未发现属于本次操作的安装锁，拒绝覆盖可能的后续安装。'}
+ }
+ if($Action -eq 'Rollback'){$script:AllowExit=$true}
+ Close-Owned
+ $state.Phase='Restoring';Save-State;Log-Step '恢复开始' '仅恢复本次程序文件和安装登记，不处理用户数据库'
+ $errors=@()
+ foreach($file in $state.Files){
+  try{
+   $destination=Child $Target $file.Relative
+   if($file.Existed){
+    $backup=Child (Join-Path $Operation 'files') $file.Relative
+    if((Get-FileHash -LiteralPath $backup).Hash.ToLowerInvariant() -ne $file.Hash){throw '原始备份校验失败'}
+    if(-not(Test-Path -LiteralPath $destination) -or (Get-FileHash -LiteralPath $destination).Hash.ToLowerInvariant() -ne $file.Hash){
+     [IO.Directory]::CreateDirectory((Split-Path -Parent $destination)) | Out-Null
+     [IO.File]::Copy($backup,$destination,$true)
+    }
+    if((Get-FileHash -LiteralPath $destination).Hash.ToLowerInvariant() -ne $file.Hash){throw '恢复回读不一致'}
+   }elseif(Test-Path -LiteralPath $destination){[IO.File]::Delete($destination)}
+  }catch{$errors+=$file.Relative+': '+$_.Exception.Message}
+ }
+ if(-not $errors.Count){try{
+  Registry-Restore $state.Registration ([bool]$state.AdminInstallMode)
+  if($state.PreviousUserRegistration -and -not (Registry-InstallPath $false)){
+   Registry-Restore $state.PreviousUserRegistration $false
+  }
+ }catch{$errors+=$_.Exception.Message}}
+ if($errors.Count){$state.Phase='RecoveryRequired';$state.Message=$errors -join "`n";Save-State;throw ('恢复未完整完成，原件仍保留：'+$Operation+"`n"+$state.Message)}
+ $state.Phase='RolledBack';$state.Message='已回读恢复安装前程序文件和安装登记；不等同于原状态本来就是健康版本。';Save-State;Clear-Gate
+ Log-Step '恢复完成' $state.Message
+}
+'@
+function Assert-LegacySource([string]$source,[string]$expected){
+ $algorithm=[Security.Cryptography.SHA256]::Create()
+ try{
+  $utf8=[Text.Encoding]::UTF8.GetBytes($source.Replace([string][char]13,''))
+  $digest=[BitConverter]::ToString($algorithm.ComputeHash($utf8)).Replace('-','').ToLowerInvariant()
+ }finally{$algorithm.Dispose()}
+ if($digest -cne $expected){throw 'Fixed 1.6.7 coordinator fixture has drifted.'}
+}
+Assert-LegacySource $legacyReadStateSource '2cd1a5c3c8ee353827c7fdfa560731bae015ade6bc9000f360ee2ef8d934c41a'
+Assert-LegacySource $legacyRestoreSource 'f77cccb0d2013c821b6aa15a186700835f91781711e21004c96b96e72323f378'
+
+# Run the actual action try/catch/finally at module scope. Never dot-source the installer,
+# load its native types, inspect the live registry or enter its real process coordinator.
+$closingNames=@(
+ 'Full','No-Links','Child','Check-Target','Test-VerifiedGateOnlyTarget','Save-Json','Save-State','Log-Step',
+ 'Snapshot-Text','Assert-RegistrationUnchanged','Install-TreeSnapshot','Tree-SnapshotText','New-ClosingRecord',
+ 'Resolve-OperationDirectory','Assert-RecordIdentity','Read-ClosingRecord','Verify-ClosingGate','Write-InstallGate',
+ 'Assert-ClosingSnapshot','Assert-ClosingOwner','Complete-ClosingOperation','Assert-InstallerInactive',
+ 'Verify-PreparedBackups','Save-PreparedState','Write-PreparedError','Payload','Read-State','Read-Operation',
+ 'Verify-StateGate','Clear-Gate','Restore-Operation')
+$closingDefinitions=@(foreach($name in $closingNames){
+ $node=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name})
+ if($node.Count -ne 1){throw ('Expected one production closing function: '+$name)}
+ $node[0].Extent.Text
+}) -join [Environment]::NewLine
+$main=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.TryStatementAst]})
+if($main.Count -ne 1 -or $main[0].CatchClauses.Count -ne 1 -or -not $main[0].Finally){throw 'Expected the action try/catch/finally.'}
+$initializers=@($ast.EndBlock.Statements | Where-Object {
+ $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+ $_.Left.VariablePath.UserPath -in @('state','closingRecord','gate','preparedByThisCall','closingCreatedByThisCall','backupStarted','code','message','result')
+} | ForEach-Object {$_.Extent.Text})
+$flow=($initializers + $main[0].Extent.Text) -join [Environment]::NewLine
+$legacyCode=$legacyReadStateSource+[Environment]::NewLine+$legacyRestoreSource
+
+function Invoke-ClosingFixture($fixture,[ValidateSet('Prepare','Inspect','InspectData','Rollback','Legacy')]$mode,[string]$fault=''){
+ $fixture.Mode=$mode;$fixture.Fault=$fault;$fixture.CloseCount=0;$fixture.RegistryWrites=0
+ $fixture.StateWrites=0;$fixture.OwnerChecks=0;$fixture.GateSeen=$false;$fixture.LegacyRejected=$false
+ $fixture.ExitCode=$null;$fixture.Prepared=$false;$fixture.Detail='';$fixture.Success=$false
+ $testModule=New-Module -Name ('Closing_'+[guid]::NewGuid().ToString('N')) -ArgumentList $fixture,$closingDefinitions,$flow,$legacyCode -ScriptBlock {
+  param($f,$definitions,$productionFlow,$legacy)
+  $ErrorActionPreference='Stop'
+  . ([scriptblock]::Create($definitions))
+  $realTarget=(Get-Command -Name Check-Target -CommandType Function).ScriptBlock
+  $realSave=(Get-Command -Name Save-Json -CommandType Function).ScriptBlock
+  $realPublish=(Get-Command -Name Save-PreparedState -CommandType Function).ScriptBlock
+  $Action=$f.Mode;$InstallerPid=321;$sid=$f.Sid;$OwnerSid=$sid;$elevated=$false;$AdminInstallMode=$false
+  $operationRoot=$f.Operations;$Operation=$f.Operation;$DataDirectory=$f.Data;$Manifest=$f.Manifest
+  $Target=if($Action -in @('Rollback','Legacy')){''}else{$f.Target}
+  $ResultFile=Join-Path $f.Root 'result.json'
+  $userRoot=Join-Path $f.Root 'SyntheticUser';$machineRoot=Join-Path $f.Root 'SyntheticMachine'
+  function Private-Directory([string]$path){
+   if(-not (Full $path).StartsWith($f.Root+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Outside fixture.'}
+   [void][IO.Directory]::CreateDirectory($path)
+  }
+  function Check-Target([string]$path,[bool]$recorded=$false){
+   if((Full $path) -ne $f.Target){throw 'Synthetic target mismatch.'}
+   # Only the synthetic seed lacks PE metadata. Empty/gate-only targets use the real check.
+   & $realTarget $path ($recorded -or [IO.File]::Exists($f.Exe))
+  }
+  function Copy-Item([string]$LiteralPath,[string]$Destination){
+   if($Destination -ne (Join-Path $Operation 'Recover.ps1')){throw 'Unexpected fixture copy.'}
+   [IO.File]::WriteAllText($Destination,'# inert fixture')
+  }
+  function Write-Permission {}
+  function Resolve-DataDirectory([string]$path,[bool]$create){if($create -or $path -ne $f.Data){throw 'Unexpected data access.'};return $path}
+  function Registry-OwnsTarget([bool]$machine){return $false}
+  function Registry-InstallPath([bool]$machine){return ''}
+  function Registry-Snapshot([bool]$machine){
+   return @{Exists=$true;Values=@(@{Name='DisplayVersion';Kind=1;Data=$f.Version})}
+  }
+  function Registry-Restore($snapshot,[bool]$machine){$f.RegistryWrites++;$f.Version=$snapshot.Values[0].Data}
+  function Get-Process([int]$Id){if($Id -ne $InstallerPid){throw 'Unexpected PID.'};[pscustomobject]@{StartTime=$f.Start}}
+  function Open-OwnedProcess([int]$ProcessId){
+   $f.OwnerChecks++
+   if($ProcessId -ne $InstallerPid){throw 'Unexpected owner PID.'}
+   if($f.Fault -eq 'owner-denied'){throw 'Synthetic owner access denied.'}
+   if($f.Fault -notin @('active','pid-reuse','owner-unknown')){return $null}
+   $holder=[UpgradeRaceFixtureProcess]::new()
+   $holder.Id=$ProcessId;$holder.Started=$f.Start;$holder.ProbeError=$f.Fault -eq 'owner-unknown'
+   if($f.Fault -eq 'pid-reuse'){$holder.Started=$holder.Started.AddSeconds(1)}
+   $f.Holder=$holder
+   return $holder
+  }
+  function Save-Json([string]$path,$value,[switch]$CreateOnly){
+   $name=Split-Path -Leaf $path
+   if($name -eq '.toolbox-installing.json'){
+    if($f.Fault -eq 'before-gate'){throw 'Synthetic interruption before gate.'}
+    if($f.Fault -eq 'other-gate'){[IO.File]::WriteAllText($path,'other-operation')}
+   }
+   if($name -eq 'state.json'){$f.StateWrites++}
+   & $realSave $path $value -CreateOnly:$CreateOnly
+   if($name -eq 'closing.json' -and $f.Fault -eq 'closing-readback'){[IO.File]::AppendAllText($path,' ')}
+   if($name -eq '.toolbox-installing.json' -and $f.Fault -eq 'after-gate'){throw 'Synthetic interruption after gate.'}
+   if($name -eq 'state.json'){
+    if($f.Fault -eq 'published-interrupt'){throw 'Synthetic interruption after publication.'}
+    if($f.Fault -eq 'readback-backup'){[IO.File]::WriteAllText((Join-Path $Operation 'files\TunHotspot.exe'),'tampered')}
+    if($f.Fault -eq 'readback-state'){[IO.File]::WriteAllText($path,'{}')}
+   }
+  }
+  function Save-PreparedState($candidate,$record){
+   if($f.Fault -in @('bad-backup','bad-backup-foreign-lock')){
+    [IO.File]::WriteAllText((Join-Path $Operation 'files\TunHotspot.exe'),'bad-backup')
+    if($f.Fault -eq 'bad-backup-foreign-lock'){$f.GateMustChange=$true}
+   }
+   if($f.Fault -eq 'missing-backup-entry'){$candidate.Files=@($candidate.Files | Where-Object {$_.Relative -ne 'TunHotspot.exe'})}
+   if($f.Fault -eq 'missing-pointer'){$candidate.Files=@($candidate.Files | Where-Object {$_.Relative -notlike 'user-data-*'})}
+   if($f.Fault -eq 'missing-uninstaller'){$candidate.Files=@($candidate.Files | Where-Object {$_.Relative -ne 'unins000.dat'})}
+   try{& $realPublish $candidate $record}
+   catch{
+    if($f.GateMustChange){[IO.File]::WriteAllText($f.Gate,'other-operation')}
+    throw
+   }
+  }
+  function Close-Owned {
+   $f.CloseCount++
+   $f.GateSeen=[IO.File]::Exists($f.Gate)
+   if(-not $f.GateSeen){throw 'Synthetic close without gate.'}
+   if($f.Fault -eq 'close-error'){throw 'Synthetic close failure.'}
+   if($f.Fault -eq 'close-change'){[IO.File]::WriteAllText($f.Exe,'late-change');throw 'Synthetic close failure.'}
+   if($f.Fault -eq 'close-owner-change'){
+    $changed=Get-Content -LiteralPath (Join-Path $Operation 'closing.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $changed.OwnerSid='foreign'
+    & $realSave (Join-Path $Operation 'closing.json') $changed
+    throw 'Synthetic close failure.'
+   }
+   if($f.Fault -eq 'during-recovery'){[IO.File]::WriteAllText((Join-Path $f.Target 'late.txt'),'changed')}
+   if($f.Fault -in @('after-prepared','after-prepared-changed') -and $f.CloseCount -eq 2){
+    if($f.Fault -eq 'after-prepared-changed'){[IO.File]::WriteAllText((Join-Path $Operation 'state.json'),'{}')}
+    throw 'Synthetic final close failure.'
+   }
+  }
+  if($Action -eq 'Legacy'){
+   . ([scriptblock]::Create($legacy))
+   $Action='Rollback'
+   try{
+    Read-State $Operation
+    Restore-Operation
+    $f.Success=$true
+   }catch [Management.Automation.ItemNotFoundException]{
+    if([string]$_.TargetObject -ne (Join-Path $Operation 'state.json')){throw}
+    $f.LegacyRejected=$true
+   }
+  }else{
+   $null=. ([scriptblock]::Create($productionFlow))
+   $f.Operation=$Operation
+   $f.ExitCode=$code
+   $f.Prepared=[IO.File]::ReadAllText($ResultFile+'.prepared') -eq '1'
+   $actual=[IO.File]::ReadAllText($ResultFile) | ConvertFrom-Json
+   $f.Detail=$actual.Message
+   $f.Success=$actual.Success
+   if($actual.Success -ne ($code -eq 0) -or $actual.Message -cne [IO.File]::ReadAllText($ResultFile+'.message')){
+    throw 'Inconsistent action result or error text.'
+   }
+  }
+  Export-ModuleMember -Function @()
+ }
+ Remove-Module -ModuleInfo $testModule -Force
+}
+function Assert-Case($condition,[string]$label){
+ if(-not $condition){throw ('Fixture '+$caseName+' failed: '+$label+' ['+$f.Mode+', exit '+$f.ExitCode+'] '+$f.Detail)}
+}
+function Assert-Refusal([string]$pattern){
+ Assert-Case ($f.ExitCode -eq 20 -and -not $f.Success -and -not $f.Prepared -and $f.Detail -match $pattern) 'wrong error or prepared flag'
+ Assert-Case ($f.RegistryWrites -eq 0 -and $f.StateWrites -eq 0) 'unexpected registry or state write'
+}
+function Read-FixtureJson([string]$path){[IO.File]::ReadAllText($path) | ConvertFrom-Json}
+function Write-FixtureJson([string]$path,$value){[IO.File]::WriteAllText($path,($value | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))}
+function New-ClosingFixture([string]$root,[bool]$empty){
+ $dir=Join-Path $root 'App'
+ [void][IO.Directory]::CreateDirectory($dir)
+ $f=@{
+  Root=$root;Target=$dir;Operations=(Join-Path $root 'operations');Operation='';Data=(Join-Path $root 'UserData')
+  Manifest=(Join-Path $root 'manifest.txt');Gate=(Join-Path $dir '.toolbox-installing.json');Exe=(Join-Path $dir 'TunHotspot.exe')
+  Sid='S-1-5-21-100-100-100-1001';Version='1.6.7-Original';Start=[datetime]::SpecifyKind([datetime]'2026-01-01',[DateTimeKind]::Utc)
+ }
+ if(-not $empty){[IO.File]::WriteAllText($f.Exe,'seed')}
+ [IO.File]::WriteAllText($f.Manifest,(('1'*64)+'  TunHotspot.exe'))
+ return $f
+}
+
+function Test-ClosingFlow([string]$caseName,[string]$root){
+ $f=New-ClosingFixture $root ($caseName -in @('empty','empty-extra','empty-prepared','missing-snapshot','null-snapshot'))
+ if($caseName -in @('multi-file','missing-uninstaller')){
+  [void][IO.Directory]::CreateDirectory((Join-Path $f.Target 'Engine'))
+  [IO.File]::WriteAllText((Join-Path $f.Target 'Engine\worker.dll'),'engine-seed')
+  [IO.File]::WriteAllText((Join-Path $f.Target 'unins000.dat'),'uninstall-seed')
+  [IO.File]::WriteAllText((Join-Path $f.Target 'files.sha256'),'old-manifest')
+  [IO.File]::WriteAllText((Join-Path $f.Target ('user-data-'+$f.Sid+'.path')),'old-pointer')
+  [IO.File]::AppendAllText($f.Manifest,([Environment]::NewLine+('2'*64)+'  Engine\worker.dll'))
+ }
+ $firstFault=switch($caseName){
+  {$_ -in @('closing-readback','missing-pointer','missing-uninstaller')} {$_;break}
+  'multi-file' {'';break}
+  {$_ -in @('before-gate','other-gate','close-error','close-change','close-owner-change','bad-backup','bad-backup-foreign-lock','readback-backup','readback-state','missing-backup-entry','after-prepared','after-prepared-changed')} {$_;break}
+  {$_ -in @('empty-prepared','prepared','prepared-foreign','prepared-target','prepared-corrupt','restoring','recovery-required','verified','legacy-prepared')} {'';break}
+  'publication-interruption' {'published-interrupt';break}
+  'partial-backup-recovery' {'bad-backup';break}
+  default {'after-gate'}
+ }
+ Invoke-ClosingFixture $f Prepare $firstFault
+ $op=$f.Operation;$closingPath=Join-Path $op 'closing.json';$statePath=Join-Path $op 'state.json'
+ $gate=$f.Gate;$exe=$f.Exe
+ if($firstFault -eq 'closing-readback'){
+  Assert-Refusal '关停记录回读不一致'
+  Assert-Case ($f.CloseCount -eq 0 -and -not [IO.File]::Exists($gate) -and -not [IO.File]::Exists($statePath)) 'trusted inconsistent Closing record'
+ }elseif($firstFault -eq 'before-gate' -or $firstFault -eq 'other-gate'){
+  Assert-Refusal '.+'
+  Assert-Case ($f.CloseCount -eq 0 -and [IO.File]::Exists($closingPath) -and -not [IO.File]::Exists($statePath)) 'close or state before gate'
+  if($firstFault -eq 'before-gate'){
+   Assert-Case (-not [IO.File]::Exists($gate) -and $f.Detail -match 'before gate') 'premature marker'
+  }else{Assert-Case ([IO.File]::ReadAllText($gate) -ceq 'other-operation') 'overwrote concurrent marker'}
+ }elseif($firstFault -in @('close-error','close-change','close-owner-change')){
+  Assert-Refusal 'Synthetic close failure'
+  Assert-Case ($f.GateSeen -and $f.CloseCount -eq 1 -and -not [IO.File]::Exists($statePath)) 'close timing'
+  if($firstFault -eq 'close-error'){
+   $resolved=Read-FixtureJson $closingPath
+   Assert-Case ($resolved.Resolution -eq 'AbortedWithoutFileOrRegistryMutation' -and $resolved.Resolved -and -not [IO.File]::Exists($gate)) 'verified abort'
+  }else{Assert-Case ([IO.File]::Exists($gate)) 'unsafe cleanup on close failure'}
+ }elseif($firstFault -in @('bad-backup','bad-backup-foreign-lock','missing-backup-entry','missing-pointer','missing-uninstaller')){
+  $expectedError=if($firstFault -eq 'missing-uninstaller'){'缺少原卸载器'}elseif($firstFault -like 'missing-*'){'缺少安装清单'}else{'备份回读失败'}
+  Assert-Refusal $expectedError
+  Assert-Case ($f.CloseCount -eq 1 -and $f.GateSeen -and [IO.File]::Exists($gate) -and [IO.File]::Exists($closingPath) -and -not [IO.File]::Exists($statePath)) 'published invalid Prepared or cleared gate'
+  if($firstFault -eq 'bad-backup-foreign-lock'){Assert-Case ([IO.File]::ReadAllText($gate) -ceq 'other-operation') 'altered foreign lock'}
+  if($caseName -eq 'partial-backup-recovery'){
+   Invoke-ClosingFixture $f Rollback
+   Assert-Case ($f.Success -and -not $f.Prepared -and $f.RegistryWrites -eq 0 -and -not [IO.File]::Exists($gate) -and [IO.File]::ReadAllText($exe) -ceq 'seed') 'partial backup treated as committed'
+  }
+ }elseif($firstFault -in @('readback-backup','readback-state','published-interrupt')){
+  Assert-Case ($f.ExitCode -eq 20 -and -not $f.Prepared -and $f.StateWrites -eq 1 -and [IO.File]::Exists($statePath) -and [IO.File]::Exists($closingPath) -and [IO.File]::Exists($gate)) 'publication failure lost gate or rewrote state'
+  $stateHash=(Get-FileHash -LiteralPath $statePath).Hash
+  Invoke-ClosingFixture $f Rollback
+  if($firstFault -eq 'published-interrupt'){
+   Assert-Case ($f.Success -and $f.RegistryWrites -eq 1 -and (Read-FixtureJson $statePath).Phase -eq 'RolledBack' -and -not [IO.File]::Exists($gate)) 'durable Prepared did not win'
+  }else{
+   Assert-Refusal '备份回读失败|恢复记录'
+   Assert-Case ($f.CloseCount -eq 0 -and [IO.File]::Exists($gate) -and $stateHash -ceq (Get-FileHash -LiteralPath $statePath).Hash) 'fell back to Closing after published state failed'
+  }
+ }elseif($firstFault -in @('after-prepared','after-prepared-changed')){
+  Assert-Case ($f.ExitCode -eq 20 -and $f.Prepared -and $f.GateSeen -and $f.CloseCount -eq 2 -and [IO.File]::Exists($gate)) 'lost prepared indicator after final close error'
+  if($firstFault -eq 'after-prepared'){
+   Assert-Case ($f.StateWrites -eq 2 -and (Read-FixtureJson $statePath).Message -eq 'Synthetic final close failure.') 'trusted error missing'
+  }else{Assert-Case ($f.StateWrites -eq 1 -and [IO.File]::ReadAllText($statePath) -ceq '{}') 'rewrote altered state'}
+ }elseif($firstFault -eq ''){
+  Assert-Case ($f.Success -and $f.Prepared -and $f.StateWrites -eq 1 -and $f.CloseCount -eq 2 -and $f.GateSeen -and -not [IO.File]::Exists($closingPath)) 'Prepare did not complete'
+  $saved=Read-FixtureJson $statePath
+  if($caseName -eq 'multi-file'){
+   Assert-Case ($saved.Phase -eq 'Prepared' -and $saved.Files.Count -eq 5 -and $saved.Payload.Count -eq 2) 'multi-file Prepared inventory'
+   foreach($file in $saved.Files){[IO.File]::WriteAllText((Join-Path $f.Target $file.Relative),'changed')}
+  }else{Assert-Case ($saved.Phase -eq 'Prepared' -and $saved.Files.Count -eq 3 -and $saved.Payload.Count -eq 1) 'incomplete Prepared record'}
+  if($caseName -eq 'empty-prepared'){
+   Invoke-ClosingFixture $f Inspect
+   Assert-Case $f.Success 'gate-only Prepared blocked inspection'
+  }
+  if($caseName -in @('prepared-foreign','prepared-target','prepared-corrupt')){
+   if($caseName -eq 'prepared-foreign'){$saved.OwnerSid='foreign'}
+   if($caseName -eq 'prepared-target'){$saved.Target=Join-Path $root 'other'}
+   if($caseName -eq 'prepared-corrupt'){$saved.Files=@()}
+   Write-FixtureJson $statePath $saved
+   $original=(Get-FileHash -LiteralPath $statePath).Hash
+   Invoke-ClosingFixture $f Prepare
+   Assert-Refusal '恢复记录'
+   Assert-Case ($original -ceq (Get-FileHash -LiteralPath $statePath).Hash -and [IO.File]::Exists($gate) -and $f.CloseCount -eq 0) 'untrusted state altered'
+  }else{
+   if($caseName -in @('restoring','recovery-required','verified')){
+    $saved.Phase=@{restoring='Restoring';'recovery-required'='RecoveryRequired';verified='Verified'}[$caseName]
+    Write-FixtureJson $statePath $saved
+   }
+   [IO.File]::WriteAllText($exe,'replacement');$f.Version='changed'
+   if($caseName -eq 'legacy-prepared'){Invoke-ClosingFixture $f Legacy}
+   else{Invoke-ClosingFixture $f Rollback 'active'}
+   Assert-Case ($f.Success -and $f.OwnerChecks -eq 0 -and $f.RegistryWrites -eq 1 -and $f.Version -ceq '1.6.7-Original' -and -not [IO.File]::Exists($gate) -and (Read-FixtureJson $statePath).Phase -eq 'RolledBack') 'Prepared rollback blocked or incomplete'
+   if($caseName -eq 'empty-prepared'){Assert-Case (-not [IO.File]::Exists($exe)) 'new file retained'}
+   else{Assert-Case ([IO.File]::ReadAllText($exe) -ceq 'seed') 'previous file not restored'}
+   if($caseName -eq 'multi-file'){
+    foreach($file in $saved.Files){Assert-Case ((Get-FileHash -LiteralPath (Join-Path $f.Target $file.Relative)).Hash -eq $file.Hash) 'multi-file rollback mismatch'}
+   }
+  }
+ }else{
+  Assert-Refusal 'after gate'
+  $closing=Read-FixtureJson $closingPath
+  $marker=Read-FixtureJson $gate
+  Assert-Case ($f.CloseCount -eq 0 -and $closing.Phase -eq 'Closing' -and $closing.Files.Count -eq 0 -and $marker.Operation -eq $op -and $marker.InstallerPid -eq 321 -and $marker.InstallerStarted -eq $f.Start.Ticks) 'incomplete early marker'
+  $mode='Rollback';$fault='';$expected='';$expectedCloses=0
+  switch($caseName){
+   'empty' {
+    Assert-Case ($closing.ClosingSnapshot -is [array] -and $closing.ClosingSnapshot.Count -eq 0) 'empty snapshot lost'
+    foreach($inspect in 'Inspect','InspectData'){Invoke-ClosingFixture $f $inspect;Assert-Case $f.Success 'empty interrupted installation cannot be inspected'}
+   }
+   'empty-extra' {$mode='Inspect';[IO.File]::WriteAllText((Join-Path $f.Target 'other.txt'),'x');$expected='其他内容'}
+   'missing-snapshot' {$closing.PSObject.Properties.Remove('ClosingSnapshot');Write-FixtureJson $closingPath $closing;$expected='文件指纹'}
+   'null-snapshot' {$closing.ClosingSnapshot=$null;Write-FixtureJson $closingPath $closing;$expected='文件指纹'}
+   'missing-files' {$closing.PSObject.Properties.Remove('Files');Write-FixtureJson $closingPath $closing;$expected='备份状态'}
+   'null-files' {$closing.Files=$null;Write-FixtureJson $closingPath $closing;$expected='备份状态'}
+   'missing-registration' {$closing.PSObject.Properties.Remove('PreviousUserRegistration');Write-FixtureJson $closingPath $closing;$expected='关停记录结构'}
+   'new-install' {[IO.File]::Delete($exe);$expected='文件或目录发生变化'}
+   'file-change' {[IO.File]::WriteAllText($exe,'SEED');$expected='文件或目录发生变化'}
+   'registry-change' {$f.Version='1.6.7-original';$expected='安装登记发生变化'}
+   'owner-change' {$closing.OwnerSid='foreign';Write-FixtureJson $closingPath $closing;$expected='账户'}
+   'target-change' {$mode='Prepare';$closing.Target=Join-Path $root 'other';Write-FixtureJson $closingPath $closing;$expected='目标目录不一致'}
+   'broken-record' {[IO.File]::WriteAllText($closingPath,'{');$expected='.+'}
+   'wrong-gate' {$marker.InstallerStarted++;Write-FixtureJson $gate $marker;$expected='身份不一致'}
+   'no-gate' {[IO.File]::Delete($gate);$expected='缺少安装锁'}
+   'active-rollback' {$fault='active';$expected='仍在进行'}
+   'active-prepare' {$mode='Prepare';$fault='active';$expected='仍在进行'}
+   'owner-unknown' {$fault=$caseName;$expected='Synthetic unverifiable exit'}
+   'owner-denied' {$fault=$caseName;$expected='Synthetic owner access denied'}
+   'pid-reuse' {$fault=$caseName}
+   'interrupted-retry' {$mode='Prepare'}
+   'stale-close-failure' {$mode='Prepare';$fault='close-error';$expectedCloses=1;$expected='Synthetic close failure'}
+   'manual-close-failure' {$fault='close-error';$expectedCloses=1;$expected='Synthetic close failure'}
+   'during-recovery' {$fault=$caseName;$expectedCloses=1;$expected='文件或目录发生变化'}
+   'legacy-rejection' {$mode='Legacy';$f.Version='external-change'}
+   'closing-recovery' {}
+   default {throw ('Unregistered closing case '+$caseName)}
+  }
+  $before=(Get-FileHash -LiteralPath $closingPath).Hash
+  if([IO.File]::Exists($gate)){$beforeGate=(Get-FileHash -LiteralPath $gate).Hash}
+  Invoke-ClosingFixture $f $mode $fault
+  if($expected -or $mode -eq 'Legacy'){
+   if($mode -eq 'Legacy'){
+    Assert-Case ($f.LegacyRejected -and $f.Version -ceq 'external-change' -and $f.RegistryWrites -eq 0 -and $f.StateWrites -eq 0) '1.6.7 reached a write before missing state rejection'
+   }else{Assert-Refusal $expected}
+   Assert-Case ($before -ceq (Get-FileHash -LiteralPath $closingPath).Hash -and $f.CloseCount -eq $expectedCloses -and -not [IO.File]::Exists($statePath)) 'modified rejected record or closed active process'
+   if($caseName -eq 'no-gate'){Assert-Case (-not [IO.File]::Exists($gate)) 'fabricated gate'}
+   else{Assert-Case ($beforeGate -ceq (Get-FileHash -LiteralPath $gate).Hash) 'cleared or changed gate on rejection'}
+  }elseif($mode -eq 'Prepare'){
+   Assert-Case ($f.Success -and $f.Prepared -and $op -ne $f.Operation -and (Read-FixtureJson $gate).Operation -eq $f.Operation -and $f.RegistryWrites -eq 0) 'stale owner recovery did not transition'
+  }else{
+   $finished=Read-FixtureJson $closingPath
+   Assert-Case ($f.Success -and $f.CloseCount -eq 1 -and $f.RegistryWrites -eq 0 -and -not [IO.File]::Exists($statePath) -and -not [IO.File]::Exists($gate) -and $finished.Resolution -eq 'AbandonedWithoutFileOrRegistryMutation' -and $finished.Resolved -and $f.Detail -match '未执行文件或登记回滚') 'did not safely retire unchanged Closing'
+  }
+  if($f.Holder){Assert-Case ($f.Holder.DisposeCount -eq 1 -and $f.Holder.KillCount -eq 0 -and $f.Holder.WindowCount -eq 0) 'unsafe installer handle handling'}
+ }
+ return [pscustomobject]@{
+  Name=$caseName;Success=$true;LastMode=$f.Mode;LastCode=$f.ExitCode;Prepared=$f.Prepared
+  CloseCalls=$f.CloseCount;StateWrites=$f.StateWrites;RegistryWrites=$f.RegistryWrites
+  MarkerRemaining=[IO.File]::Exists($gate);LegacyRejected=$f.LegacyRejected
+ }
+}
+
+$closingCases=@('empty','empty-extra','new-install','file-change','registry-change','missing-snapshot','null-snapshot',
+ 'missing-files','null-files','missing-registration','closing-readback','before-gate','other-gate','close-error','close-change','close-owner-change',
+ 'multi-file','missing-pointer','missing-uninstaller',
+ 'bad-backup','bad-backup-foreign-lock','missing-backup-entry','readback-backup','readback-state','publication-interruption',
+ 'after-prepared','after-prepared-changed','closing-recovery','partial-backup-recovery','interrupted-retry',
+ 'owner-change','target-change','broken-record','wrong-gate','no-gate','active-rollback','active-prepare',
+ 'owner-unknown','owner-denied','pid-reuse','stale-close-failure','manual-close-failure','during-recovery',
+ 'empty-prepared','prepared','prepared-foreign','prepared-target','prepared-corrupt','restoring','recovery-required','verified')
+$legacyCases=@('legacy-rejection','legacy-prepared')
 $closingResults=[Collections.Generic.List[object]]::new()
-try{foreach($caseName in $closingCases){$closingResults.Add((& $closingModule {param($n) Run-ClosingCase $n} $caseName))}}finally{Remove-Module -ModuleInfo $closingModule -Force -ErrorAction SilentlyContinue}
-$legacyHashAlgorithm=[Security.Cryptography.SHA256]::Create()
-try{$legacyFixtureSha=([BitConverter]::ToString($legacyHashAlgorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes(($legacyReadStateSource -replace "`r`n","`n"))))).Replace('-','').ToLowerInvariant()}finally{$legacyHashAlgorithm.Dispose()}
-if($legacyFixtureSha -ne '2cd1a5c3c8ee353827c7fdfa560731bae015ade6bc9000f360ee2ef8d934c41a'){throw 'Fixed 1.6.7 Read-State fixture has drifted.'}
-$oldTokens=$null;$oldErrors=$null;$oldAst=[Management.Automation.Language.Parser]::ParseInput($legacyReadStateSource,[ref]$oldTokens,[ref]$oldErrors)
-if($oldErrors.Count){throw ('Fixed 1.6.7 coordinator parse error: '+$oldErrors[0].Message)}
-$oldStateNode=@($oldAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-State'},$true))
-if($oldStateNode.Count -ne 1){throw 'Fixed 1.6.7 Read-State was not found.'}
-$oldModule=New-Module -Name ('UpgradeOldClosing_'+[guid]::NewGuid().ToString('N')) -ArgumentList $oldStateNode[0].Extent.Text -ScriptBlock {
- param($definition);. ([scriptblock]::Create($definition));function Full([string]$path){[IO.Path]::GetFullPath($path).TrimEnd('\')};function No-Links([string]$path){};function Private-Directory([string]$path){};function Check-Target([string]$path,[bool]$recorded=$false){return $path}
- function Run-OldClosingCase([string]$root){$script:operationRoot=Join-Path $root 'Operations';$script:Operation=Join-Path $script:operationRoot ([guid]::NewGuid().ToString('N'));$script:sid='S-1-5-21-100-100-100-1001';$script:elevated=$false;$script:state=$null;[IO.Directory]::CreateDirectory($script:Operation)|Out-Null;[IO.File]::WriteAllText((Join-Path $script:Operation 'closing.json'),'{}');$failed=$false;$message='';try{Read-State $script:Operation}catch{$failed=$true;$message=$_.Exception.Message};Remove-Item -LiteralPath $root -Recurse -Force;[pscustomobject]@{Rejected=$failed;Message=$message;StateFileCreated=$false}}
- Export-ModuleMember -Function Run-OldClosingCase
+$legacyResults=[Collections.Generic.List[object]]::new()
+$temporaryRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$fixtureRoot=Join-Path $temporaryRoot ('tunhotspot-closing-fixture-'+[guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $fixtureRoot){throw 'Fixture root already exists.'}
+[void][IO.Directory]::CreateDirectory($fixtureRoot)
+[ToolboxUpgradeNative]::FixtureRoot=$fixtureRoot+'\'
+try{
+ foreach($caseName in ($closingCases+$legacyCases)){
+  $row=Test-ClosingFlow $caseName (Join-Path $fixtureRoot $caseName)
+  if($row -is [array] -or $row.Name -cne $caseName -or -not $row.Success){throw ('Missing or ambiguous fixture result: '+$caseName)}
+  if($legacyCases -contains $caseName){$legacyResults.Add($row)}else{$closingResults.Add($row)}
+ }
+}finally{
+ [ToolboxUpgradeNative]::FixtureRoot=$null
+ $resolved=(Resolve-Path -LiteralPath $fixtureRoot).ProviderPath
+ if((Split-Path -Parent $resolved) -ne $temporaryRoot -or $resolved -ne $fixtureRoot -or
+    (Split-Path -Leaf $resolved) -notmatch '^tunhotspot-closing-fixture-[a-f0-9]{32}$' -or
+    ((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Fixture cleanup path mismatch.'}
+ Remove-Item -LiteralPath $resolved -Recurse -Force
 }
-$oldRoot=Join-Path $env:TEMP ('tunhotspot-old-closing-'+[guid]::NewGuid().ToString('N'));$oldResult=& $oldModule {param($root) Run-OldClosingCase $root} $oldRoot;Remove-Module -ModuleInfo $oldModule -Force -ErrorAction SilentlyContinue
-if(-not $oldResult.Rejected){throw 'Fixed 1.6.7 Read-State accepted a Closing-only operation.'}
-[pscustomobject]@{Success=$true;Checks=$results.Count;PowerShell=$PSVersionTable.PSVersion.ToString();CoordinatorSHA256=(Get-FileHash -LiteralPath $coordinator -Algorithm SHA256).Hash.ToLowerInvariant();Runtime='Memory fixtures and production AST functions only';LiveCimCalls=0;LiveProcessActions=0;Cases=$results} | ConvertTo-Json -Depth 6
+[pscustomobject]@{
+ Success=$true;Checks=($results.Count+$closingResults.Count+$legacyResults.Count);PowerShell=$PSVersionTable.PSVersion.ToString()
+ CoordinatorSHA256=(Get-FileHash -LiteralPath $coordinator -Algorithm SHA256).Hash.ToLowerInvariant()
+ Runtime='Synthetic handles, temporary files and isolated coordinator action AST';LiveCimCalls=0;LiveProcessActions=0
+ TemporaryRootRemoved=(-not (Test-Path -LiteralPath $fixtureRoot))
+ ProcessChecks=$results.Count;ClosingChecks=$closingResults.Count;LegacyChecks=$legacyResults.Count
+ Cases=$results;ClosingCases=$closingResults;LegacyCases=$legacyResults
+} | ConvertTo-Json -Depth 6

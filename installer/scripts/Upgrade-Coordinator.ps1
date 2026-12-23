@@ -29,6 +29,8 @@ $state=$null
 $closingRecord=$null
 $gate=''
 $preparedByThisCall=$false
+$closingCreatedByThisCall=$false
+$backupStarted=$false
 $code=0
 $message=''
 $result=[ordered]@{Success=$false;Action=$Action;OwnerSid=$sid;Elevated=$elevated;Operation='';Message=''}
@@ -75,27 +77,21 @@ function Test-VerifiedGateOnlyTarget([string]$path){
  $gatePath=Join-Path $path '.toolbox-installing.json'
  if(-not (Test-Path -LiteralPath $gatePath -PathType Leaf) -or (Get-Item -LiteralPath $gatePath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){return $false}
  $gate=Get-Content -LiteralPath $gatePath -Raw -Encoding UTF8 | ConvertFrom-Json
- $operation=Full ([string]$gate.Operation);$root=Full $operationRoot
- if(-not $operation.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)){return $false}
- $id=Split-Path -Leaf $operation;$guid=[Guid]::Empty
- if(-not [Guid]::TryParseExact($id,'N',[ref]$guid)){return $false}
- No-Links $operation
- $statePath=Join-Path $operation 'state.json';$closingPath=Join-Path $operation 'closing.json'
- if(Test-Path -LiteralPath $statePath -PathType Leaf){
+ $operation=Resolve-OperationDirectory $gate.Operation
+ $statePath=Child $operation 'state.json';$closingPath=Child $operation 'closing.json'
+ if(Test-Path -LiteralPath $statePath){
   $record=Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
-  if($record.Schema -ne 1 -or $record.Phase -notin @('Prepared','Verified','Restoring','RecoveryRequired')){return $false}
-  if(@($record.Files).Count -lt 1){return $false}
-  foreach($file in @($record.Files)){
-   $backup=Child (Join-Path $operation 'files') ([string]$file.Relative)
-   if([bool]$file.Existed -and (-not (Test-Path -LiteralPath $backup -PathType Leaf) -or (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant() -ne [string]$file.Hash)){return $false}
-   if(-not [bool]$file.Existed -and (Test-Path -LiteralPath $backup)){return $false}
-  }
+  Assert-RecordIdentity $record
+  if($record.Phase -notin @('Prepared','Verified','Restoring','RecoveryRequired')){return $false}
+  if(@(Get-ChildItem -LiteralPath $path -Force).Count -ne 1){return $false}
+  Verify-PreparedBackups $record
  }elseif(Test-Path -LiteralPath $closingPath -PathType Leaf){
-  $record=Get-Content -LiteralPath $closingPath -Raw -Encoding UTF8 | ConvertFrom-Json
-  if($record.Schema -ne 1 -or $record.Phase -ne 'Closing' -or $record.Operation -ne $operation -or @($record.Files).Count -ne 0 -or $null -eq $record.ClosingSnapshot){return $false}
- if(-not [string]::Equals((Tree-SnapshotText @($record.ClosingSnapshot)),(Tree-SnapshotText @(Install-TreeSnapshot)),[StringComparison]::Ordinal)){return $false}
+  $record=Read-ClosingRecord $operation
+  Verify-ClosingGate $record $gate
+  if($record.ClosingSnapshot.Count -ne 0 -or @(Get-ChildItem -LiteralPath $path -Force).Count -ne 1){return $false}
+  Assert-ClosingSnapshot $record
  }else{return $false}
- if(-not (Full ([string]$record.Target)).Equals((Full $path),[StringComparison]::OrdinalIgnoreCase) -or $record.OwnerSid -ne $sid -or [bool]$record.Elevated -ne $elevated -or $record.Machine -ne $env:COMPUTERNAME){return $false}
+ if((Full $record.Target) -ne $path){return $false}
  if([int]$gate.InstallerPid -le 0 -or [long]$gate.InstallerStarted -le 0){return $false}
  return $true
 }
@@ -180,14 +176,17 @@ function Private-Directory([string]$path){
  $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity.User,$rights,$inherit,'None','Allow'))
  [IO.Directory]::CreateDirectory($path,$security) | Out-Null
 }
-function Save-Json([string]$path,$value){
+function Save-Json([string]$path,$value,[switch]$CreateOnly){
  No-Links $path
  $text=$value | ConvertTo-Json -Depth 12
  $temporary=$path+'.new-'+[Guid]::NewGuid().ToString('N')
  $bytes=[Text.UTF8Encoding]::new($false).GetBytes($text)
  $stream=[IO.FileStream]::new($temporary,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
  try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
- [ToolboxUpgradeNative]::Replace($temporary,$path)
+ if($CreateOnly){
+  # A concurrent publisher must never lose its gate or its recovery record.
+  try{[IO.File]::Move($temporary,$path)}catch{[IO.File]::Delete($temporary);throw}
+ }else{[ToolboxUpgradeNative]::Replace($temporary,$path)}
 }
 function Save-State{Save-Json (Join-Path $Operation 'state.json') $script:state}
 function Snapshot-Text($snapshot){
@@ -200,18 +199,18 @@ function Assert-RegistrationUnchanged($expected,[bool]$machine,[string]$label){
  if(-not [string]::Equals((Snapshot-Text $actual),(Snapshot-Text $expected),[StringComparison]::Ordinal)){throw ('关停期间'+$label+'发生变化，保留安装锁。')}
 }
 function Install-TreeSnapshot{
- $records=@()
- if(-not (Test-Path -LiteralPath $Target -PathType Container)){return $records}
+ $records=[Collections.Generic.List[object]]::new()
+ if(-not (Test-Path -LiteralPath $Target -PathType Container)){throw '关停目标目录不存在，保留安装锁。'}
  $root=Full $Target;$pending=[Collections.Generic.Stack[string]]::new();$pending.Push($root)
  while($pending.Count){
   $directory=$pending.Pop()
   foreach($item in Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop){
    if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw '安装目录含重解析点，无法安全记录关停快照。'}
    $relative=$item.FullName.Substring($root.Length).TrimStart('\')
-   if($relative.Equals('.toolbox-installing.json',[StringComparison]::OrdinalIgnoreCase)){continue}
+   if(-not $item.PSIsContainer -and $relative.Equals('.toolbox-installing.json',[StringComparison]::OrdinalIgnoreCase)){continue}
    [void](Child $root $relative)
-   if($item.PSIsContainer){$records+=@{Relative=$relative;Kind='Directory';Length=[long]0;Hash=''};$pending.Push($item.FullName)}
-   else{$records+=@{Relative=$relative;Kind='File';Length=[long]$item.Length;Hash=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}}
+   if($item.PSIsContainer){$records.Add(@{Relative=$relative;Kind='Directory';Length=[long]0;Hash=''});$pending.Push($item.FullName)}
+   else{$records.Add(@{Relative=$relative;Kind='File';Length=[long]$item.Length;Hash=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()})}
   }
  }
  return @($records | Sort-Object Relative,Kind)
@@ -223,82 +222,150 @@ function Tree-SnapshotText([object[]]$snapshot){
 function New-ClosingRecord([string]$target,[string]$dataDirectory,[object[]]$payload,$registration,$previousUserRegistration,[int]$installerPid,[long]$installerStarted){
  return [ordered]@{Schema=1;Phase='Closing';Operation=$Operation;AdminInstallMode=[bool]$AdminInstallMode;PreviousUserRegistration=$previousUserRegistration;OwnerSid=$sid;Machine=$env:COMPUTERNAME;Elevated=$elevated;Target=$target;DataDirectory=$dataDirectory;InstallerPid=$installerPid;InstallerStarted=$installerStarted;Files=@();Payload=@($payload);Registration=$registration;ClosingSnapshot=@(Install-TreeSnapshot);Created=[DateTimeOffset]::Now.ToString('o');Resolution='';Resolved=''}
 }
-function Read-ClosingRecord([string]$path){
- $script:Operation=Full $path;No-Links $Operation
- if(-not $Operation.StartsWith((Full $operationRoot)+'\',[StringComparison]::OrdinalIgnoreCase)){throw '关停记录不属于当前账户和权限范围。'}
- $identifier=Split-Path -Leaf $Operation;$valid=[Guid]::Empty
- if(-not [Guid]::TryParseExact($identifier,'N',[ref]$valid)){throw '关停编号无效。'}
+function Resolve-OperationDirectory([string]$path){
+ $directory=Full $path;$valid=[Guid]::Empty
+ if((Split-Path -Parent $directory) -ne (Full $operationRoot) -or
+    -not [Guid]::TryParseExact((Split-Path -Leaf $directory),'N',[ref]$valid)){throw '恢复记录不属于当前账户和权限范围。'}
+ No-Links $directory
+ if(-not (Test-Path -LiteralPath $directory -PathType Container)){throw '未找到本次恢复目录。'}
  Private-Directory $operationRoot
- $record=Get-Content -LiteralPath (Join-Path $Operation 'closing.json') -Raw -Encoding UTF8 | ConvertFrom-Json
- if([int]$record.Schema -ne 1 -or $record.Phase -ne 'Closing' -or $record.Operation -ne $Operation){throw '关停记录结构或阶段不匹配，保留安装锁。'}
- if($record.OwnerSid -ne $sid -or [bool]$record.Elevated -ne $elevated -or $record.Machine -ne $env:COMPUTERNAME){throw '关停记录的账户、机器或权限不一致，保留安装锁。'}
- $script:Target=Check-Target $record.Target $true
- if($null -eq $record.Registration -or $null -eq $record.ClosingSnapshot){throw '关停记录缺少安装登记或文件指纹，保留安装锁。'}
- if(@($record.Files).Count -ne 0){throw '关停记录含备份文件状态，拒绝按未备份阶段处理。'}
+ Private-Directory $directory
+ return $directory
+}
+function Assert-RecordIdentity($record){
+ if($record.Schema -ne 1 -or $record.OwnerSid -ne $sid -or $record.Elevated -isnot [bool] -or
+    $record.Elevated -ne $elevated -or $record.Machine -ne $env:COMPUTERNAME -or
+    $record.AdminInstallMode -isnot [bool] -or $record.Registration.Exists -isnot [bool] -or
+    $record.Registration.Values -isnot [array]){throw '恢复记录的账户、机器、权限或安装登记不一致。'}
+ if(-not $record.Target -or ($Target -and (Full $Target) -ne (Full $record.Target))){throw '恢复记录的目标目录不一致，保留安装锁。'}
+}
+function Read-ClosingRecord([string]$path,[string]$expectedJson){
+ $directory=Resolve-OperationDirectory $path
+ $json=Get-Content -LiteralPath (Child $directory 'closing.json') -Raw -Encoding UTF8
+ if($expectedJson -and -not [string]::Equals($json,$expectedJson,[StringComparison]::Ordinal)){throw '关停记录回读不一致，拒绝建立安装锁。'}
+ $record=$json | ConvertFrom-Json
+ Assert-RecordIdentity $record
+ if($record.Phase -ne 'Closing' -or $record.Operation -ne $directory -or
+    -not $record.PSObject.Properties['PreviousUserRegistration'] -or
+    ($null -ne $record.PreviousUserRegistration -and ($record.PreviousUserRegistration.Exists -isnot [bool] -or $record.PreviousUserRegistration.Values -isnot [array])) -or
+    [int]$record.InstallerPid -le 0 -or [long]$record.InstallerStarted -le 0){throw '关停记录结构或阶段不匹配，保留安装锁。'}
+ if($record.Files -isnot [array] -or $record.Files.Count -ne 0 -or $record.ClosingSnapshot -isnot [array]){
+  throw '关停记录缺少文件指纹或包含异常的备份状态，保留安装锁。'
+ }
  return $record
 }
 function Verify-ClosingGate($record,$gateRecord){
- if($gateRecord.Operation -ne $record.Operation -or [int]$gateRecord.InstallerPid -ne [int]$record.InstallerPid -or [long]$gateRecord.InstallerStarted -ne [long]$record.InstallerStarted){throw '安装锁与关停记录身份不一致，保留安装锁。'}
+ if($gateRecord.Schema -ne 1 -or $gateRecord.Operation -ne $record.Operation -or
+    [int]$gateRecord.InstallerPid -ne [int]$record.InstallerPid -or [long]$gateRecord.InstallerStarted -ne [long]$record.InstallerStarted){throw '安装锁与关停记录身份不一致，保留安装锁。'}
 }
 function Write-InstallGate([string]$gate,[string]$operation,[int]$installerPid,[long]$installerStarted){
- Save-Json $gate ([ordered]@{Schema=1;Operation=$operation;InstallerPid=$installerPid;InstallerStarted=$installerStarted})
+ Save-Json $gate ([ordered]@{Schema=1;Operation=$operation;InstallerPid=$installerPid;InstallerStarted=$installerStarted}) -CreateOnly
  $record=Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
- if($record.Operation -ne $operation -or [int]$record.InstallerPid -ne $installerPid -or [long]$record.InstallerStarted -ne $installerStarted){throw '安装锁回读不一致，拒绝关闭进程。'}
+ if($record.Schema -ne 1 -or $record.Operation -ne $operation -or [int]$record.InstallerPid -ne $installerPid -or [long]$record.InstallerStarted -ne $installerStarted){throw '安装锁回读不一致，拒绝关闭进程。'}
 }
 function Assert-ClosingSnapshot{
  param($record=$script:closingRecord)
- if(-not $record -or $record.Phase -ne 'Closing'){throw '关停记录阶段不匹配，保留安装锁。'}
- if(@($record.Files).Count -ne 0){throw '关停阶段包含程序备份记录，拒绝按未备份状态处理。'}
- if($null -eq $record.ClosingSnapshot){throw '关停阶段缺少文件指纹，拒绝清理安装锁。'}
+ Assert-RecordIdentity $record
+ if($record.Phase -ne 'Closing' -or $record.Operation -ne $Operation -or $record.Files -isnot [array] -or
+    $record.Files.Count -ne 0 -or $record.ClosingSnapshot -isnot [array]){throw '关停记录或文件指纹不完整，保留安装锁。'}
  $actual=@(Install-TreeSnapshot)
  if(-not [string]::Equals((Tree-SnapshotText @($record.ClosingSnapshot)),(Tree-SnapshotText $actual),[StringComparison]::Ordinal)){throw '关停期间安装目录文件或目录发生变化，保留安装锁。'}
  Assert-RegistrationUnchanged $record.Registration ([bool]$record.AdminInstallMode) '安装登记'
  if($record.PreviousUserRegistration){Assert-RegistrationUnchanged $record.PreviousUserRegistration $false '当前用户登记'}
 }
-function Abort-ClosingOperation([string]$gate,$record){
- $gateRecord=Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
- Verify-ClosingGate $record $gateRecord
- Assert-ClosingSnapshot $record
- $record.Resolution='AbortedWithoutFileOrRegistryMutation';$record.Resolved=[DateTimeOffset]::Now.ToString('o')
- Save-Json (Join-Path $Operation 'closing.json') $record
- Clear-Gate
-}
-function Restore-ClosingOperation([string]$gate,[switch]$KeepGate){
+function Assert-ClosingOwner($record){
  if(Test-Path -LiteralPath (Join-Path $Operation 'state.json')){throw '完整恢复状态已存在，拒绝按未备份关停记录清理。'}
- $record=Read-ClosingRecord $Operation
- $gateRecord=Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
- Verify-ClosingGate $record $gateRecord
+ $persisted=Read-ClosingRecord $Operation
+ if(-not [string]::Equals(($record | ConvertTo-Json -Depth 12 -Compress),($persisted | ConvertTo-Json -Depth 12 -Compress),[StringComparison]::Ordinal)){
+  throw '关停记录在协调期间发生变化，保留安装锁。'
+ }
+ $gatePath=Child $Target '.toolbox-installing.json'
+ if(-not (Test-Path -LiteralPath $gatePath -PathType Leaf)){throw '关停阶段缺少安装锁，保留关停记录。'}
+ Verify-ClosingGate $record (Get-Content -LiteralPath $gatePath -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+function Complete-ClosingOperation($record,[string]$resolution,[switch]$KeepGate){
+ Assert-ClosingOwner $record
  Assert-ClosingSnapshot $record
- if($Action -eq 'Rollback'){$script:AllowExit=$true}
- Close-Owned
- Assert-ClosingSnapshot $record
- $record.Resolution='AbandonedWithoutFileOrRegistryMutation';$record.Resolved=[DateTimeOffset]::Now.ToString('o')
+ Assert-ClosingOwner $record
+ $record.Resolution=$resolution;$record.Resolved=[DateTimeOffset]::Now.ToString('o')
  Save-Json (Join-Path $Operation 'closing.json') $record
- if(-not $KeepGate){Clear-Gate}
- return $record
+ if(-not $KeepGate){Clear-Gate -Closing $record}
+}
+function Assert-InstallerInactive($record){
+ $installerId=[int]$record.InstallerPid;$started=[long]$record.InstallerStarted
+ if($installerId -le 0 -or $started -le 0){throw '安装锁缺少有效进程身份，保留安装锁。'}
+ # Only a missing PID, a terminated handle or a different start time proves this instance is gone.
+ $installer=Open-OwnedProcess $installerId
+ if($installer){
+  try{
+   [void]$installer.get_Handle()
+   if(-not $installer.get_HasExited() -and $installer.get_StartTime().ToUniversalTime().Ticks -eq $started){throw '另一安装/恢复仍在进行。'}
+  }finally{$installer.Dispose()}
+ }
 }
 function Verify-PreparedBackups($candidate){
- if($candidate.Phase -ne 'Prepared' -or @($candidate.Files).Count -lt 1){throw '完整备份状态未达到 Prepared，拒绝继续。'}
+ if($candidate.Files -isnot [array] -or $candidate.Files.Count -lt 1 -or $candidate.Payload -isnot [array] -or $candidate.Payload.Count -lt 1){
+  throw '完整备份状态无文件清单，拒绝继续。'
+ }
+ $seen=@{}
  foreach($file in @($candidate.Files)){
   $destination=Child $Target ([string]$file.Relative)
+  if($seen.ContainsKey($destination) -or $file.Existed -isnot [bool] -or $destination -eq (Join-Path $Target '.toolbox-installing.json')){throw '备份文件清单重复或无效。'}
+  $seen[$destination]=$true
   $backup=Child (Join-Path $Operation 'files') ([string]$file.Relative)
   if([bool]$file.Existed){
    if(-not (Test-Path -LiteralPath $backup -PathType Leaf) -or (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant() -ne [string]$file.Hash){throw ('备份回读失败：'+$file.Relative)}
   }elseif(Test-Path -LiteralPath $backup){throw ('未存在的原文件却产生备份：'+$file.Relative)}
  }
+ $required=@($candidate.Payload | ForEach-Object {$_.Relative})+@('files.sha256',('user-data-'+$sid+'.path'))
+ foreach($relative in $required){
+  if(-not $seen.ContainsKey((Child $Target $relative))){throw '缺少安装清单对应的备份记录。'}
+ }
 }
 function Save-PreparedState($candidate,$record){
- Assert-ClosingSnapshot $record
- if($candidate.Target -ne $record.Target -or $candidate.OwnerSid -ne $record.OwnerSid -or [bool]$candidate.Elevated -ne [bool]$record.Elevated -or $candidate.Machine -ne $record.Machine -or -not [string]::Equals((Snapshot-Text $candidate.Registration),(Snapshot-Text $record.Registration),[StringComparison]::Ordinal)){throw 'Prepared 状态与已核验关停记录不一致，保留安装锁。'}
- $candidate.Phase='Prepared'
+ Assert-ClosingOwner $record
+ if($candidate.Phase -ne 'Prepared' -or $candidate.Target -ne $record.Target -or $candidate.OwnerSid -ne $record.OwnerSid -or
+    $candidate.Elevated -ne $record.Elevated -or $candidate.AdminInstallMode -ne $record.AdminInstallMode -or $candidate.Machine -ne $record.Machine -or
+    -not [string]::Equals((Snapshot-Text $candidate.Registration),(Snapshot-Text $record.Registration),[StringComparison]::Ordinal) -or
+    -not [string]::Equals((Snapshot-Text $candidate.PreviousUserRegistration),(Snapshot-Text $record.PreviousUserRegistration),[StringComparison]::Ordinal)){
+  throw 'Prepared 状态与已核验关停记录不一致，保留安装锁。'
+ }
+ $original=@{}
+ foreach($entry in $record.ClosingSnapshot){$original[(Child $Target $entry.Relative)]=$entry}
+ $uninstallers=@($record.ClosingSnapshot | Where-Object {$_.Kind -eq 'File' -and $_.Relative -match '^unins\d+\.(exe|dat|msg)$'})
+ foreach($uninstaller in $uninstallers){
+  if($candidate.Files.Relative -notcontains $uninstaller.Relative){throw '缺少原卸载器的备份记录。'}
+ }
+ foreach($file in $candidate.Files){
+  $entry=$original[(Child $Target $file.Relative)]
+  if($file.Existed -ne ($null -ne $entry) -or ($entry -and ($entry.Kind -ne 'File' -or $entry.Hash -ne $file.Hash))){
+   throw ('备份与关停前记录不一致：'+$file.Relative)
+  }
+ }
  Verify-PreparedBackups $candidate
- Save-Json (Join-Path $Operation 'state.json') $candidate
- $verified=Get-Content -LiteralPath (Join-Path $Operation 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ Assert-ClosingSnapshot $record
+ Assert-ClosingOwner $record
+ $statePath=Child $Operation 'state.json'
+ $expected=$candidate | ConvertTo-Json -Depth 12
+ Save-Json $statePath $candidate -CreateOnly
+ $stored=Get-Content -LiteralPath $statePath -Raw -Encoding UTF8
+ if(-not [string]::Equals($expected,$stored,[StringComparison]::Ordinal)){throw 'Prepared 状态回读不一致，保留安装锁。'}
+ $verified=$stored | ConvertFrom-Json
  Verify-PreparedBackups $verified
- if($verified.Phase -ne 'Prepared' -or $verified.Target -ne $record.Target -or $verified.OwnerSid -ne $record.OwnerSid){throw 'Prepared 状态回读身份不一致，保留安装锁。'}
- $closingPath=Join-Path $Operation 'closing.json'
- if(Test-Path -LiteralPath $closingPath -PathType Leaf){[IO.File]::Delete($closingPath)}
+ Verify-ClosingGate $record (Get-Content -LiteralPath (Child $Target '.toolbox-installing.json') -Raw -Encoding UTF8 | ConvertFrom-Json)
+ [IO.File]::Delete((Child $Operation 'closing.json'))
  return $verified
+}
+function Write-PreparedError([string]$failureMessage){
+ # Only annotate the same verified record issued by this Prepare. Never reconstruct state in catch.
+ if($Action -ne 'Prepare' -or -not $preparedByThisCall -or $state.Phase -ne 'Prepared'){return}
+ Verify-ClosingGate $closingRecord (Get-Content -LiteralPath (Child $Target '.toolbox-installing.json') -Raw -Encoding UTF8 | ConvertFrom-Json)
+ $persisted=Get-Content -LiteralPath (Child $Operation 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ if(-not [string]::Equals(($persisted | ConvertTo-Json -Depth 12 -Compress),($state | ConvertTo-Json -Depth 12 -Compress),[StringComparison]::Ordinal)){return}
+ Verify-PreparedBackups $persisted
+ $state.Message=$failureMessage
+ Save-State
+ Log-Step '错误' $failureMessage
 }
 function Log-Step([string]$step,[string]$detail){
  if($Operation -and (Test-Path -LiteralPath $Operation)){
@@ -507,48 +574,51 @@ function Registry-Restore($snapshot,[bool]$MachineMode){
  }finally{$key.Dispose()}
 }
 function Read-State([string]$path){
- $script:Operation=Full $path;No-Links $Operation
- if(-not $Operation.StartsWith((Full $operationRoot)+'\',[StringComparison]::OrdinalIgnoreCase)){throw '恢复记录不属于当前账户和权限范围。'}
- $identifier=Split-Path -Leaf $Operation;$valid=[Guid]::Empty
- if(-not[Guid]::TryParseExact($identifier,'N',[ref]$valid)){throw '恢复编号无效。'}
- Private-Directory $operationRoot
- $script:state=Get-Content -LiteralPath (Join-Path $Operation 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
- if($state.OwnerSid -ne $sid -or [bool]$state.Elevated -ne $elevated -or $state.Machine -ne $env:COMPUTERNAME){throw '恢复记录的账户、机器或权限不一致。'}
- $script:Target=Check-Target $state.Target $true
- foreach($file in $state.Files){[void](Child $Target $file.Relative);[void](Child (Join-Path $Operation 'files') $file.Relative)}
+ $loaded=Get-Content -LiteralPath (Child $path 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ Assert-RecordIdentity $loaded
+ if($loaded.Phase -notin @('Prepared','Verified','Restoring','RecoveryRequired','Committed','RolledBack') -or
+    $loaded.Files -isnot [array] -or $loaded.Files.Count -eq 0 -or $loaded.Payload -isnot [array] -or $loaded.Payload.Count -eq 0){
+  throw '恢复记录缺少有效阶段或文件清单，保留安装锁。'
+ }
+ $checkedTarget=Check-Target $loaded.Target $true
+ foreach($file in $loaded.Files){[void](Child $checkedTarget $file.Relative);[void](Child (Join-Path $path 'files') $file.Relative)}
+ $script:Target=$checkedTarget
+ $script:state=$loaded
 }
 function Read-Operation([string]$path){
- $script:Operation=Full $path;No-Links $Operation
  $script:state=$null;$script:closingRecord=$null
- $statePath=Join-Path $Operation 'state.json';$closingPath=Join-Path $Operation 'closing.json'
- if(Test-Path -LiteralPath $statePath -PathType Leaf){Read-State $Operation;return 'PreparedState'}
- if(Test-Path -LiteralPath $closingPath -PathType Leaf){$script:closingRecord=Read-ClosingRecord $Operation;return 'Closing'}
+ $script:Operation=Resolve-OperationDirectory $path
+ # state.json wins even across a crash between its atomic publication and closing.json removal.
+ if(Test-Path -LiteralPath (Child $Operation 'state.json')){Read-State $Operation;return 'PreparedState'}
+ if(Test-Path -LiteralPath (Child $Operation 'closing.json') -PathType Leaf){
+  $loaded=Read-ClosingRecord $Operation
+  $script:Target=Check-Target $loaded.Target $true
+  $script:closingRecord=$loaded
+  return 'Closing'
+ }
  throw '安装操作缺少可识别的状态记录，保留安装锁。'
 }
 function Verify-StateGate($gateRecord){
  if(-not $gateRecord.Operation -or (Full ([string]$gateRecord.Operation)) -ne $Operation -or [int]$gateRecord.InstallerPid -le 0 -or [long]$gateRecord.InstallerStarted -le 0){throw '安装锁与恢复记录不一致，保留安装锁。'}
 }
-function Clear-Gate {
- $gate=Join-Path $Target '.toolbox-installing.json'
+function Clear-Gate($Closing=$null) {
+ $gate=Child $Target '.toolbox-installing.json'
  if(Test-Path -LiteralPath $gate){
   $record=Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
   if($record.Operation -ne $Operation){throw '安装锁属于另一操作，未删除。'}
+  if($Closing){Verify-ClosingGate $Closing $record}
   [IO.File]::Delete($gate)
- }
+ }elseif($Closing){throw '关停阶段缺少安装锁，保留关停记录。'}
 }
 function Restore-Operation([switch]$KeepGate) {
  if($closingRecord){
-  $gatePath=Join-Path $Target '.toolbox-installing.json'
-  if(-not (Test-Path -LiteralPath $gatePath -PathType Leaf)){throw '关停阶段缺少安装锁，保留关停记录。'}
-  $gateRecord=Get-Content -LiteralPath $gatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-  Verify-ClosingGate $closingRecord $gateRecord
+  Assert-ClosingOwner $closingRecord
+  # Restore.cmd runs without Inno's per-target mutex. Never preempt a live Closing owner.
+  if($Action -eq 'Rollback'){Assert-InstallerInactive $closingRecord}
   Assert-ClosingSnapshot $closingRecord
   if($Action -eq 'Rollback'){$script:AllowExit=$true}
   Close-Owned
-  Assert-ClosingSnapshot $closingRecord
-  $closingRecord.Resolution='AbandonedWithoutFileOrRegistryMutation';$closingRecord.Resolved=[DateTimeOffset]::Now.ToString('o')
-  Save-Json (Join-Path $Operation 'closing.json') $closingRecord
-  if(-not $KeepGate){Clear-Gate}
+  Complete-ClosingOperation $closingRecord 'AbandonedWithoutFileOrRegistryMutation' -KeepGate:$KeepGate
   return
  }
  if($state.Phase -notin @('Prepared','Verified','Restoring','RecoveryRequired','Committed','RolledBack')){throw '未知安装状态，保留安装锁。'}
@@ -558,6 +628,7 @@ function Restore-Operation([switch]$KeepGate) {
   $gate=Join-Path $Target '.toolbox-installing.json'
   if(-not(Test-Path -LiteralPath $gate) -or (Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json).Operation -ne $Operation){throw '未发现属于本次操作的安装锁，拒绝覆盖可能的后续安装。'}
  }
+ Verify-PreparedBackups $state
  if($Action -eq 'Rollback'){$script:AllowExit=$true}
  Close-Owned
  $state.Phase='Restoring';Save-State;Log-Step '恢复开始' '仅恢复本次程序文件和安装登记，不处理用户数据库'
@@ -607,19 +678,17 @@ try{
    $payload=@(Payload $Manifest)
    if($InstallerPid -le 0){throw '缺少安装器身份，尚未处理进程或文件。'}
    $parent=Get-Process -Id $InstallerPid -ErrorAction Stop
-   $gate=Join-Path $Target '.toolbox-installing.json'
+   $gate=Child $Target '.toolbox-installing.json'
    if(Test-Path -LiteralPath $gate){
     $requestedTarget=$Target
     $pending=Get-Content -LiteralPath $gate -Raw -Encoding UTF8 | ConvertFrom-Json
-    $alive=Get-Process -Id ([int]$pending.InstallerPid) -ErrorAction SilentlyContinue
-    if($alive -and $alive.StartTime.ToUniversalTime().Ticks -eq [long]$pending.InstallerStarted){throw '另一安装/恢复仍在进行。'}
-     $operationKind=Read-Operation $pending.Operation
-     Verify-StateGate $pending
+    Assert-InstallerInactive $pending
+    $operationKind=Read-Operation $pending.Operation
+    Verify-StateGate $pending
     if(-not $Target.Equals($requestedTarget,[StringComparison]::OrdinalIgnoreCase)){throw '遗留安装锁的目标目录不一致，未执行恢复。'}
-     if($operationKind -eq 'Closing'){$closingRecord=Read-ClosingRecord $pending.Operation;Restore-Operation}
-     elseif($state.Phase -notin @('Committed','RolledBack')){Restore-Operation}
-     else{Clear-Gate}
-     $state=$null;$closingRecord=$null;$Operation=''
+    if($operationKind -eq 'Closing' -or $state.Phase -notin @('Committed','RolledBack')){Restore-Operation}
+    else{Clear-Gate}
+    $state=$null;$closingRecord=$null;$Operation=''
    }
     Write-Output 'INSTALL_STAGE:closing'
     [IO.Directory]::CreateDirectory($Target) | Out-Null
@@ -634,13 +703,16 @@ try{
     $registration=Registry-Snapshot ([bool]$AdminInstallMode)
     $installerStarted=$parent.StartTime.ToUniversalTime().Ticks
     $closingRecord=New-ClosingRecord $Target $DataDirectory $payload $registration $previousUserRegistration $InstallerPid $installerStarted
-    Save-Json (Join-Path $Operation 'closing.json') $closingRecord
-    $closingRecord=Read-ClosingRecord $Operation
+    Save-Json (Join-Path $Operation 'closing.json') $closingRecord -CreateOnly
+    $closingRecord=Read-ClosingRecord $Operation ($closingRecord | ConvertTo-Json -Depth 12)
     Write-InstallGate $gate $Operation $InstallerPid $installerStarted
+    Assert-ClosingOwner $closingRecord
+    $closingCreatedByThisCall=$true
     Write-Output 'INSTALL_STAGE:close'
     Close-Owned
     foreach($item in $payload){$path=Child $Target $item.Relative;if(Test-Path -LiteralPath $path -PathType Leaf){$errorCode=[ToolboxUpgradeNative]::Access($path,$false);if($errorCode){throw "文件仍被占用或无写入权限：$($item.Relative)；Windows 错误 $errorCode。尚未替换程序。"}}}
     Write-Output 'INSTALL_STAGE:backup'
+    $backupStarted=$true
     $records=@()
     foreach($relative in $names | Select-Object -Unique){
      $path=Child $Target $relative;$exists=Test-Path -LiteralPath $path -PathType Leaf
@@ -653,8 +725,8 @@ try{
      }
      $records+=@{Relative=$relative;Existed=[bool]$exists;Hash=$hash}
     }
-    $state=[ordered]@{Schema=1;AdminInstallMode=[bool]$AdminInstallMode;PreviousUserRegistration=$previousUserRegistration;OwnerSid=$sid;Machine=$env:COMPUTERNAME;Elevated=$elevated;Target=$Target;DataDirectory=$DataDirectory;Phase='Prepared';Message='';Files=$records;Payload=$payload;Registration=$registration;Created=[DateTimeOffset]::Now.ToString('o')}
-    $state=Save-PreparedState $state $closingRecord
+    $candidateState=[ordered]@{Schema=1;AdminInstallMode=[bool]$AdminInstallMode;PreviousUserRegistration=$previousUserRegistration;OwnerSid=$sid;Machine=$env:COMPUTERNAME;Elevated=$elevated;Target=$Target;DataDirectory=$DataDirectory;Phase='Prepared';Message='';Files=$records;Payload=$payload;Registration=$registration;Created=[DateTimeOffset]::Now.ToString('o')}
+    $state=Save-PreparedState $candidateState $closingRecord
     $preparedByThisCall=$true
     Log-Step '备份完成' ('文件记录 '+$records.Count+'；可执行 Recover.ps1 -Action Rollback -Operation 本目录 -ResultFile 临时结果文件')
     Close-Owned
@@ -665,8 +737,10 @@ try{
    $operationKind=Read-Operation $Operation
    $result.Operation=$Operation
    if($Action -eq 'Rollback'){
-    if($operationKind -eq 'Closing'){Restore-Operation}else{if($state.Phase -ne 'RolledBack'){Restore-Operation};$message=$state.Message}
-    if($operationKind -eq 'Closing'){$message=$closingRecord.Message}
+    if($operationKind -eq 'Closing'){
+     Restore-Operation
+     $message='文件及安装登记与关停前一致，已解除中断的安装锁。未执行文件或登记回滚。'
+    }else{if($state.Phase -ne 'RolledBack'){Restore-Operation};$message=$state.Message}
     $result.Success=$true
    }
   elseif($Action -eq 'VerifyAndCommit'){
@@ -697,10 +771,16 @@ try{
 }catch{
  if(-not $code){$code=20}
  $message=$_.Exception.Message
- if($closingRecord -and -not $preparedByThisCall -and (Test-Path -LiteralPath $gate) -and -not (Test-Path -LiteralPath (Join-Path $Operation 'state.json'))){
-  try{Abort-ClosingOperation $gate $closingRecord;$message+=' 已确认未备份且未修改文件或登记，安装锁已安全清除。'}catch{$message+=' 关停记录仍被保留，未能证明文件和登记未变化。'}
+ # A pending upgrade read from disk is never this call's Closing operation.
+ if($Action -eq 'Prepare' -and $closingCreatedByThisCall -and -not $preparedByThisCall){
+  if(-not $backupStarted){
+   try{
+    Complete-ClosingOperation $closingRecord 'AbortedWithoutFileOrRegistryMutation'
+    $message+=' 已核对程序文件和安装登记未变化，已解除本次安装锁。'
+   }catch{$message+=' 无法确认本次关停状态，已保留安装锁和恢复记录。'}
+  }else{$message+=' 备份或状态核验尚未完成，已保留安装锁和恢复记录。'}
  }
- if($state){try{$state.Message=$message;Save-State;Log-Step '错误' $message}catch{}}
+ if($preparedByThisCall){try{Write-PreparedError $message}catch{}}
 }finally{
  $result.Message=$message;$result.Operation=$Operation
  $parent=Split-Path -Parent (Full $ResultFile);No-Links $parent
