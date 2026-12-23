@@ -31,6 +31,7 @@ $gate=''
 $preparedByThisCall=$false
 $closingCreatedByThisCall=$false
 $backupStarted=$false
+$commitAudit=$null
 $code=0
 $message=''
 $result=[ordered]@{Success=$false;Action=$Action;OwnerSid=$sid;Elevated=$elevated;Operation='';Message=''}
@@ -366,6 +367,25 @@ function Write-PreparedError([string]$failureMessage){
  $state.Message=$failureMessage
  Save-State
  Log-Step '错误' $failureMessage
+}
+function Get-CommitAuditContext($previous=$null){
+ if($Action -ne 'VerifyAndCommit' -or $state.Phase -notin @('Prepared','Verified')){throw '当前阶段不允许记录安装提交错误。'}
+ $directory=Resolve-OperationDirectory $Operation
+ Assert-RecordIdentity $state
+ $expected=$state | ConvertTo-Json -Depth 12 -Compress
+ $persisted=Get-Content -LiteralPath (Child $directory 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ if(-not [string]::Equals($expected,($persisted | ConvertTo-Json -Depth 12 -Compress),[StringComparison]::Ordinal)){
+  throw '安装提交状态发生变化，未追加错误记录。'
+ }
+ Verify-PreparedBackups $persisted
+ $gateRecord=Get-Content -LiteralPath (Child $Target '.toolbox-installing.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ Verify-StateGate $gateRecord
+ if($gateRecord.Schema -ne 1 -or [int]$gateRecord.InstallerPid -ne $InstallerPid){throw '安装提交进程与安装锁不一致。'}
+ $context=[ordered]@{Operation=$directory;Target=$Target;StateJson=$expected;GateJson=($gateRecord | ConvertTo-Json -Depth 5 -Compress)}
+ if($previous -and ($previous.Operation -cne $context.Operation -or $previous.Target -cne $context.Target -or $previous.GateJson -cne $context.GateJson)){
+  throw '安装提交操作或安装锁发生变化，未追加错误记录。'
+ }
+ return $context
 }
 function Log-Step([string]$step,[string]$detail){
  if($Operation -and (Test-Path -LiteralPath $Operation)){
@@ -746,6 +766,7 @@ try{
   elseif($Action -eq 'VerifyAndCommit'){
     if($operationKind -ne 'PreparedState'){throw '安装状态缺少完整 Prepared 记录，不能提交。'}
    if($state.Phase -ne 'Prepared'){throw '安装状态与校验阶段不符，不能提交。'}
+   $commitAudit=Get-CommitAuditContext
    Write-Output 'INSTALL_STAGE:verify'
    $failures=@();foreach($file in $state.Payload){$path=Child $Target $file.Relative;if(-not(Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() -ne $file.Hash){$failures+=$file.Relative}}
    if($InjectVerificationFailure){
@@ -753,7 +774,9 @@ try{
     $failures+='QA 注入的安装后校验失败'
    }
    if($failures.Count){throw ('安装后核验失败：'+($failures -join ', '))}
-   $state.Phase='Verified';Save-State;Log-Step '文件核验通过' ([string]$state.Payload.Count)
+   $state.Phase='Verified';Save-State
+   $commitAudit=Get-CommitAuditContext $commitAudit
+   Log-Step '文件核验通过' ([string]$state.Payload.Count)
    Write-Output 'INSTALL_STAGE:commit'
    $directory=Resolve-DataDirectory $state.DataDirectory $true
    $pointer=Child $Target ('user-data-'+$sid+'.path')
@@ -781,6 +804,15 @@ try{
   }else{$message+=' 备份或状态核验尚未完成，已保留安装锁和恢复记录。'}
  }
  if($preparedByThisCall){try{Write-PreparedError $message}catch{}}
+ if($commitAudit){
+  try{
+   $currentAudit=Get-CommitAuditContext $commitAudit
+   if([string]::Equals(($currentAudit | ConvertTo-Json -Depth 5 -Compress),($commitAudit | ConvertTo-Json -Depth 5 -Compress),[StringComparison]::Ordinal)){
+    [void](Child $Operation 'steps.jsonl')
+    Log-Step '错误' $message
+   }
+  }catch{} # Audit failure must retain the original failure, gate and persisted recovery state.
+ }
 }finally{
  $result.Message=$message;$result.Operation=$Operation
  $parent=Split-Path -Parent (Full $ResultFile);No-Links $parent

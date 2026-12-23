@@ -1,4 +1,4 @@
-﻿param([switch]$ClosingOnly)
+﻿param([switch]$ClosingOnly,[switch]$CommitAuditOnly)
 $ErrorActionPreference='Stop'
 $coordinator=Join-Path $PSScriptRoot '..\..\installer\scripts\Upgrade-Coordinator.ps1'
 $tokens=$null;$parseErrors=$null
@@ -197,7 +197,7 @@ $cases=@('empty','close-empty','valid-ui','allowed-mcp','allowed-hotspot','other
  'other-owner','empty-owner','owner-status','unknown-path','changed-path','pid-reuse','unsupported-worker','batch-denied',
  'scan-budget','restart-budget','poll-budget')
 try{
- if(-not $ClosingOnly){
+ if(-not $ClosingOnly -and -not $CommitAuditOnly){
   foreach($caseName in $cases){$result=& $module {param($caseName) Verify-Case $caseName} $caseName;$results.Add($result)}
  }
 }finally{Remove-Module -ModuleInfo $module -Force -ErrorAction SilentlyContinue}
@@ -281,7 +281,7 @@ $closingNames=@(
  'Snapshot-Text','Assert-RegistrationUnchanged','Install-TreeSnapshot','Tree-SnapshotText','New-ClosingRecord',
  'Resolve-OperationDirectory','Assert-RecordIdentity','Read-ClosingRecord','Verify-ClosingGate','Write-InstallGate',
  'Assert-ClosingSnapshot','Assert-ClosingOwner','Complete-ClosingOperation','Assert-InstallerInactive',
- 'Verify-PreparedBackups','Save-PreparedState','Write-PreparedError','Payload','Read-State','Read-Operation',
+ 'Verify-PreparedBackups','Save-PreparedState','Write-PreparedError','Get-CommitAuditContext','Payload','Read-State','Read-Operation',
  'Verify-StateGate','Clear-Gate','Restore-Operation')
 $closingDefinitions=@(foreach($name in $closingNames){
  $node=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name})
@@ -292,12 +292,12 @@ $main=@($ast.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.L
 if($main.Count -ne 1 -or $main[0].CatchClauses.Count -ne 1 -or -not $main[0].Finally){throw 'Expected the action try/catch/finally.'}
 $initializers=@($ast.EndBlock.Statements | Where-Object {
  $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
- $_.Left.VariablePath.UserPath -in @('state','closingRecord','gate','preparedByThisCall','closingCreatedByThisCall','backupStarted','code','message','result')
+ $_.Left.VariablePath.UserPath -in @('state','closingRecord','gate','preparedByThisCall','closingCreatedByThisCall','backupStarted','commitAudit','code','message','result')
 } | ForEach-Object {$_.Extent.Text})
 $flow=($initializers + $main[0].Extent.Text) -join [Environment]::NewLine
 $legacyCode=$legacyReadStateSource+[Environment]::NewLine+$legacyRestoreSource
 
-function Invoke-ClosingFixture($fixture,[ValidateSet('Prepare','Inspect','InspectData','Rollback','Legacy')]$mode,[string]$fault=''){
+function Invoke-ClosingFixture($fixture,[ValidateSet('Prepare','Inspect','InspectData','VerifyAndCommit','Rollback','Legacy')]$mode,[string]$fault=''){
  $fixture.Mode=$mode;$fixture.Fault=$fault;$fixture.CloseCount=0;$fixture.RegistryWrites=0
  $fixture.StateWrites=0;$fixture.OwnerChecks=0;$fixture.GateSeen=$false;$fixture.LegacyRejected=$false
  $fixture.ExitCode=$null;$fixture.Prepared=$false;$fixture.Detail='';$fixture.Success=$false
@@ -327,7 +327,28 @@ function Invoke-ClosingFixture($fixture,[ValidateSet('Prepare','Inspect','Inspec
    [IO.File]::WriteAllText($Destination,'# inert fixture')
   }
   function Write-Permission {}
-  function Resolve-DataDirectory([string]$path,[bool]$create){if($create -or $path -ne $f.Data){throw 'Unexpected data access.'};return $path}
+  function Resolve-DataDirectory([string]$path,[bool]$create){
+   if($create -and $f.Mode -eq 'VerifyAndCommit' -and $path -eq $f.Data){
+    $statePath=Join-Path $Operation 'state.json'
+    if($f.Fault -eq 'audit-state-changed'){[IO.File]::WriteAllText($statePath,'{}')}
+    if($f.Fault -eq 'audit-state-message'){
+     $changed=Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+     $changed.Message='later-operation-change'
+     & $realSave $statePath $changed
+    }
+    if($f.Fault -in @('audit-gate-changed','audit-gate-foreign')){
+     $changed=Get-Content -LiteralPath $f.Gate -Raw -Encoding UTF8 | ConvertFrom-Json
+     if($f.Fault -eq 'audit-gate-changed'){$changed.InstallerStarted++}else{$changed.Operation=Join-Path $f.Operations ([guid]::NewGuid().ToString('N'))}
+     & $realSave $f.Gate $changed
+    }
+    if($f.Fault -eq 'audit-gate-missing'){[IO.File]::Delete($f.Gate)}
+    if($f.Fault -eq 'audit-backup-changed'){[IO.File]::WriteAllText((Join-Path $Operation 'files\TunHotspot.exe'),'changed-backup')}
+    if($f.Fault -eq 'audit-locked-log'){$f.LogLock=[IO.FileStream]::new((Join-Path $Operation 'steps.jsonl'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
+    throw 'Synthetic Commit failure.'
+   }
+   if($create -or $path -ne $f.Data){throw 'Unexpected data access.'}
+   return $path
+  }
   function Registry-OwnsTarget([bool]$machine){return $false}
   function Registry-InstallPath([bool]$machine){return ''}
   function Registry-Snapshot([bool]$machine){
@@ -603,6 +624,70 @@ function Test-ClosingFlow([string]$caseName,[string]$root){
  }
 }
 
+function Test-CommitAudit([string]$caseName,[string]$root){
+ $f=New-ClosingFixture $root $false
+ [IO.File]::WriteAllText($f.Manifest,((Get-FileHash -LiteralPath $f.Exe).Hash.ToLowerInvariant()+'  TunHotspot.exe'))
+ Invoke-ClosingFixture $f Prepare
+ if(-not $f.Success -or -not $f.Prepared){throw 'Commit audit baseline Prepare failed.'}
+ $statePath=Join-Path $f.Operation 'state.json';$stepsPath=Join-Path $f.Operation 'steps.jsonl'
+ $initial=Read-FixtureJson $statePath
+ switch($caseName){
+  'foreign-owner' {$initial.OwnerSid='foreign';Write-FixtureJson $statePath $initial}
+  'foreign-target' {$initial.Target=Join-Path $root 'Other';Write-FixtureJson $statePath $initial}
+  'wrong-phase' {$initial.Phase='Committed';Write-FixtureJson $statePath $initial}
+  'corrupt-state' {[IO.File]::WriteAllText($statePath,'{')}
+  'missing-gate' {[IO.File]::Delete($f.Gate)}
+  'foreign-gate' {$changed=Read-FixtureJson $f.Gate;$changed.Operation=Join-Path $f.Operations ([guid]::NewGuid().ToString('N'));Write-FixtureJson $f.Gate $changed}
+  'wrong-installer' {$changed=Read-FixtureJson $f.Gate;$changed.InstallerPid++;Write-FixtureJson $f.Gate $changed}
+  'bad-backup' {[IO.File]::WriteAllText((Join-Path $f.Operation 'files\TunHotspot.exe'),'bad-backup')}
+  'payload-failure' {[IO.File]::WriteAllText($f.Exe,'bad-payload')}
+ }
+ $stateBefore=[IO.File]::ReadAllText($statePath)
+ $gateBefore=if([IO.File]::Exists($f.Gate)){[IO.File]::ReadAllText($f.Gate)}else{$null}
+ $fault=if($caseName -in @('state-changed','state-message','gate-changed','gate-foreign','gate-missing','backup-changed','locked-log')){'audit-'+$caseName}else{''}
+ try{Invoke-ClosingFixture $f VerifyAndCommit $fault}
+ finally{if($f.LogLock){$f.LogLock.Dispose()}}
+ if($f.Success -or $f.ExitCode -ne 20 -or $f.Prepared -or $f.RegistryWrites -ne 0 -or $f.CloseCount -ne 0){throw ('Unsafe failed Commit result: '+$caseName)}
+ $steps=@(Get-Content -LiteralPath $stepsPath -Encoding UTF8 | ForEach-Object {$_ | ConvertFrom-Json})
+ $errors=@($steps | Where-Object Step -CEQ '错误')
+ $expectedAudit=$caseName -in @('commit-failure','payload-failure')
+ if($errors.Count -ne [int]$expectedAudit){throw ('Incorrect error audit count: '+$caseName)}
+ $preflightRejected=$caseName -in @('foreign-owner','foreign-target','wrong-phase','corrupt-state','missing-gate','foreign-gate','wrong-installer','bad-backup')
+ if($preflightRejected -or $caseName -eq 'payload-failure'){
+  if($f.StateWrites -ne 0 -or [IO.File]::ReadAllText($statePath) -cne $stateBefore){throw ('Untrusted state was rewritten: '+$caseName)}
+ }else{
+  if($f.StateWrites -ne 1){throw ('Catch wrote recovery state: '+$caseName)}
+  $after=Read-FixtureJson $statePath
+  if($caseName -eq 'state-changed'){
+   if([IO.File]::ReadAllText($statePath) -cne '{}'){throw 'Catch reconstructed the changed state.'}
+  }elseif($after.Phase -ne 'Verified' -or $after.Message -cne $(if($caseName -eq 'state-message'){'later-operation-change'}else{''})){
+   throw ('Catch changed the Verified recovery record: '+$caseName)
+  }
+ }
+ if($caseName -in @('gate-missing','missing-gate')){
+  if([IO.File]::Exists($f.Gate)){throw 'Catch recreated a missing gate.'}
+ }elseif(-not [IO.File]::Exists($f.Gate)){throw ('Catch cleared a retained gate: '+$caseName)}
+ if($caseName -notin @('gate-changed','gate-foreign','gate-missing','missing-gate') -and [IO.File]::ReadAllText($f.Gate) -cne $gateBefore){throw ('Catch changed gate bytes: '+$caseName)}
+ if($caseName -eq 'payload-failure'){
+  if($f.Detail -notmatch '安装后核验失败' -or $errors[0].Detail -cne $f.Detail){throw 'Payload failure audit lost original error.'}
+ }elseif(-not $preflightRejected -and $f.Detail -cne 'Synthetic Commit failure.'){throw ('Audit hid the original Commit error: '+$caseName)}
+ $stateWrites=$f.StateWrites;$gateRetained=[IO.File]::Exists($f.Gate);$rollbackVerified=$false
+ if($caseName -eq 'commit-failure'){
+  if($errors[0].Detail -cne $f.Detail){throw 'Commit error audit text differs.'}
+  Invoke-ClosingFixture $f Rollback
+  $steps=@(Get-Content -LiteralPath $stepsPath -Encoding UTF8 | ForEach-Object {$_ | ConvertFrom-Json})
+  $position=-1
+  foreach($name in @('文件核验通过','错误','恢复开始','恢复完成')){
+   $next=@(for($index=$position+1;$index -lt $steps.Count;$index++){if($steps[$index].Step -ceq $name){$index;break}})
+   if($next.Count -ne 1){throw ('Missing actual action audit sequence: '+$name)}
+   $position=$next[0]
+  }
+  if(-not $f.Success -or $f.RegistryWrites -ne 1 -or (Read-FixtureJson $statePath).Phase -ne 'RolledBack' -or [IO.File]::Exists($f.Gate) -or [IO.File]::ReadAllText($f.Exe) -cne 'seed'){throw 'Actual action rollback after Commit error failed.'}
+  $rollbackVerified=$true
+ }
+ return [pscustomobject]@{Name=$caseName;Success=$true;ErrorAuditAppended=$expectedAudit;CommitStateWrites=$stateWrites;GateRetainedAfterFailure=$gateRetained;RollbackVerified=$rollbackVerified;RegistryOrStateReconstructedInCatch=$false}
+}
+
 $closingCases=@('empty','empty-extra','new-install','file-change','registry-change','missing-snapshot','null-snapshot',
  'missing-files','null-files','missing-registration','closing-readback','before-gate','other-gate','close-error','close-change','close-owner-change',
  'multi-file','missing-pointer','missing-uninstaller',
@@ -614,16 +699,27 @@ $closingCases=@('empty','empty-extra','new-install','file-change','registry-chan
 $legacyCases=@('legacy-rejection','legacy-prepared')
 $closingResults=[Collections.Generic.List[object]]::new()
 $legacyResults=[Collections.Generic.List[object]]::new()
+$commitAuditResults=[Collections.Generic.List[object]]::new()
+$commitAuditCases=@('commit-failure','payload-failure','foreign-owner','foreign-target','wrong-phase','corrupt-state',
+ 'missing-gate','foreign-gate','wrong-installer','bad-backup','state-changed','state-message','gate-changed','gate-foreign',
+ 'gate-missing','backup-changed','locked-log')
 $temporaryRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $fixtureRoot=Join-Path $temporaryRoot ('tunhotspot-closing-fixture-'+[guid]::NewGuid().ToString('N'))
 if(Test-Path -LiteralPath $fixtureRoot){throw 'Fixture root already exists.'}
 [void][IO.Directory]::CreateDirectory($fixtureRoot)
 [ToolboxUpgradeNative]::FixtureRoot=$fixtureRoot+'\'
 try{
- foreach($caseName in ($closingCases+$legacyCases)){
+ foreach($caseName in @($closingCases+$legacyCases | Where-Object {-not $CommitAuditOnly})){
   $row=Test-ClosingFlow $caseName (Join-Path $fixtureRoot $caseName)
   if($row -is [array] -or $row.Name -cne $caseName -or -not $row.Success){throw ('Missing or ambiguous fixture result: '+$caseName)}
   if($legacyCases -contains $caseName){$legacyResults.Add($row)}else{$closingResults.Add($row)}
+ }
+ if(-not $ClosingOnly){
+  foreach($caseName in $commitAuditCases){
+   $row=Test-CommitAudit $caseName (Join-Path $fixtureRoot ('commit-audit-'+$caseName))
+   if($row -is [array] -or $row.Name -cne $caseName -or -not $row.Success){throw ('Missing commit audit result: '+$caseName)}
+   $commitAuditResults.Add($row)
+  }
  }
 }finally{
  [ToolboxUpgradeNative]::FixtureRoot=$null
@@ -634,10 +730,10 @@ try{
  Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 [pscustomobject]@{
- Success=$true;Checks=($results.Count+$closingResults.Count+$legacyResults.Count);PowerShell=$PSVersionTable.PSVersion.ToString()
+ Success=$true;Checks=($results.Count+$closingResults.Count+$legacyResults.Count+$commitAuditResults.Count);PowerShell=$PSVersionTable.PSVersion.ToString()
  CoordinatorSHA256=(Get-FileHash -LiteralPath $coordinator -Algorithm SHA256).Hash.ToLowerInvariant()
  Runtime='Synthetic handles, temporary files and isolated coordinator action AST';LiveCimCalls=0;LiveProcessActions=0
  TemporaryRootRemoved=(-not (Test-Path -LiteralPath $fixtureRoot))
- ProcessChecks=$results.Count;ClosingChecks=$closingResults.Count;LegacyChecks=$legacyResults.Count
- Cases=$results;ClosingCases=$closingResults;LegacyCases=$legacyResults
+ ProcessChecks=$results.Count;ClosingChecks=$closingResults.Count;LegacyChecks=$legacyResults.Count;CommitAuditChecks=$commitAuditResults.Count
+ Cases=$results;ClosingCases=$closingResults;LegacyCases=$legacyResults;CommitAuditCases=$commitAuditResults
 } | ConvertTo-Json -Depth 6
