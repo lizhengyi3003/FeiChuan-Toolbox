@@ -188,4 +188,79 @@ $cases=@('empty','close-empty','valid-ui','allowed-mcp','allowed-hotspot','other
 try{
  foreach($caseName in $cases){$result=& $module {param($caseName) Verify-Case $caseName} $caseName;$results.Add($result)}
 }finally{Remove-Module -ModuleInfo $module -Force -ErrorAction SilentlyContinue}
+$repositoryRoot=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$legacyReadStateSource=@'
+function Read-State([string]$path){
+ $script:Operation=Full $path;No-Links $Operation
+ if(-not $Operation.StartsWith((Full $operationRoot)+'\',[StringComparison]::OrdinalIgnoreCase)){throw '恢复记录不属于当前账户和权限范围。'}
+ $identifier=Split-Path -Leaf $Operation;$valid=[Guid]::Empty
+ if(-not[Guid]::TryParseExact($identifier,'N',[ref]$valid)){throw '恢复编号无效。'}
+ Private-Directory $operationRoot
+ $script:state=Get-Content -LiteralPath (Join-Path $Operation 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ if($state.OwnerSid -ne $sid -or [bool]$state.Elevated -ne $elevated -or $state.Machine -ne $env:COMPUTERNAME){throw '恢复记录的账户、机器或权限不一致。'}
+ $script:Target=Check-Target $state.Target $true
+ foreach($file in $state.Files){[void](Child $Target $file.Relative);[void](Child (Join-Path $Operation 'files') $file.Relative)}
+}
+'@
+$closingNames=@('Full','No-Links','Child','Check-Target','Test-VerifiedGateOnlyTarget','Private-Directory','Save-Json','Snapshot-Text','Registry-Snapshot','Assert-RegistrationUnchanged','Install-TreeSnapshot','Tree-SnapshotText','New-ClosingRecord','Read-ClosingRecord','Verify-ClosingGate','Write-InstallGate','Assert-ClosingSnapshot','Verify-PreparedBackups','Save-PreparedState','Read-State','Read-Operation','Verify-StateGate','Clear-Gate')
+$closingDefinitions=@(foreach($name in $closingNames){
+ $matches=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true))
+ if($matches.Count -ne 1){throw ('Expected one production closing function: '+$name)}
+ $matches[0].Extent.Text
+}) -join [Environment]::NewLine
+$closingModule=New-Module -Name ('UpgradeClosing_'+[guid]::NewGuid().ToString('N')) -ArgumentList $closingDefinitions -ScriptBlock {
+ param($definitions)
+ . ([scriptblock]::Create($definitions))
+ function Assert($condition,[string]$message){if(-not $condition){throw $message}}
+ function No-Links([string]$path){}
+ function Private-Directory([string]$path){if(-not (Test-Path -LiteralPath $path)){[IO.Directory]::CreateDirectory($path)|Out-Null}}
+ function Full([string]$path){[IO.Path]::GetFullPath($path).TrimEnd('\')}
+ function Child([string]$base,[string]$relative){if([IO.Path]::IsPathRooted($relative)){throw 'Synthetic absolute child.'};return (Full (Join-Path $base $relative))}
+ function Save-Json([string]$path,$value){$parent=Split-Path -Parent $path;if(-not(Test-Path -LiteralPath $parent)){[IO.Directory]::CreateDirectory($parent)|Out-Null};[IO.File]::WriteAllText($path,($value|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))}
+ function Registry-Snapshot([bool]$machine){return [ordered]@{Exists=[bool]$script:registry.Exists;Values=@($script:registry.Values | ForEach-Object {[ordered]@{Name=$_.Name;Kind=$_.Kind;Data=$_.Data}})}}
+ function Registry-Restore($snapshot,[bool]$machine){$script:registry=$snapshot;$script:registryWrites++}
+ function Check-Target([string]$path,[bool]$recorded=$false){return (Full $path)}
+ function Clear-Gate{$gate=Join-Path $script:Target '.toolbox-installing.json';if(Test-Path -LiteralPath $gate){[IO.File]::Delete($gate);$script:gateClears++}}
+ function Run-ClosingCase([string]$caseName){
+  $root=Join-Path $env:TEMP ('tunhotspot-closing-fixture-'+[guid]::NewGuid().ToString('N'));$script:Target=Join-Path $root 'Target';$script:operationRoot=Join-Path $root 'Operations';$script:Operation=Join-Path $script:operationRoot ([guid]::NewGuid().ToString('N'));$script:DataDirectory=Join-Path $root 'Data';$script:sid='S-1-5-21-100-100-100-1001';$script:elevated=$false;$script:AdminInstallMode=$false;$script:state=$null;$script:closingRecord=$null;$script:gateClears=0;$script:registryWrites=0;$script:registry=[ordered]@{Exists=$true;Values=@([ordered]@{Name='DisplayVersion';Kind=1;Data='1.6.9'})}
+  [IO.Directory]::CreateDirectory($script:Target)|Out-Null;[IO.Directory]::CreateDirectory($script:operationRoot)|Out-Null;[IO.Directory]::CreateDirectory($script:Operation)|Out-Null
+  if($caseName -in @('file-change','prepared','new-install')){[IO.File]::WriteAllText((Join-Path $script:Target 'TunHotspot.exe'),'seed',[Text.UTF8Encoding]::new($false))}
+  $registration=Registry-Snapshot $false;$record=New-ClosingRecord $script:Target $script:DataDirectory @() $registration $null 321 123456789
+  Save-Json (Join-Path $script:Operation 'closing.json') $record;Write-InstallGate (Join-Path $script:Target '.toolbox-installing.json') $script:Operation 321 123456789
+  $read=Read-ClosingRecord $script:Operation
+  if($caseName -eq 'empty'){
+   Assert ($null -ne $read.ClosingSnapshot -and @($read.ClosingSnapshot).Count -eq 0) 'A valid empty ClosingSnapshot was lost during JSON roundtrip.'
+   Assert-ClosingSnapshot $read
+   Assert (Check-Target $script:Target).Equals((Full $script:Target),[StringComparison]::OrdinalIgnoreCase) 'Gate-only new target was not accepted with its verified Closing record.'
+  }elseif($caseName -eq 'new-install'){
+   Assert (@(Install-TreeSnapshot).Count -eq 1) 'Seeded synthetic target was not captured.'
+   [IO.File]::Delete((Join-Path $script:Target 'TunHotspot.exe'));$failed=$false;try{Assert-ClosingSnapshot $read}catch{$failed=$true};Assert $failed 'Removed seed executable was accepted during Closing.';Assert (Test-Path -LiteralPath (Join-Path $script:Target '.toolbox-installing.json')) 'Gate was cleared after a new-install target mutation.'
+  }elseif($caseName -eq 'file-change'){
+   [IO.File]::WriteAllText((Join-Path $script:Target 'TunHotspot.exe'),'changed',[Text.UTF8Encoding]::new($false));$failed=$false;try{Assert-ClosingSnapshot $read}catch{$failed=$true};Assert $failed 'File mutation was accepted while Closing.';Assert (Test-Path -LiteralPath (Join-Path $script:Target '.toolbox-installing.json')) 'Gate was cleared after file mutation.'
+  }elseif($caseName -eq 'registry-change'){
+   $script:registry.Values[0].Data='1.6.9-mutated';$failed=$false;try{Assert-ClosingSnapshot $read}catch{$failed=$true};Assert $failed 'Registry mutation was accepted while Closing.'
+  }elseif($caseName -eq 'prepared'){
+   $backup=Join-Path $script:Operation 'files\TunHotspot.exe';[IO.Directory]::CreateDirectory((Split-Path -Parent $backup))|Out-Null;Copy-Item -LiteralPath (Join-Path $script:Target 'TunHotspot.exe') -Destination $backup
+   $candidate=[ordered]@{Schema=1;AdminInstallMode=$false;PreviousUserRegistration=$null;OwnerSid=$script:sid;Machine=$env:COMPUTERNAME;Elevated=$false;Target=$script:Target;DataDirectory=$script:DataDirectory;Phase='Prepared';Message='';Files=@(@{Relative='TunHotspot.exe';Existed=$true;Hash=(Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant()});Payload=@();Registration=$registration;Created='2026-12-22T00:00:00Z'}
+   $saved=Save-PreparedState $candidate $read;Assert ($saved.Phase -eq 'Prepared') 'Prepared state did not roundtrip.';Assert (Test-Path -LiteralPath (Join-Path $script:Operation 'state.json')) 'Prepared state file missing.'
+  }
+  Remove-Item -LiteralPath $root -Recurse -Force
+  return [pscustomobject]@{Case=$caseName;Success=$true;GateClears=$script:gateClears;RegistryWrites=$script:registryWrites}
+ }
+ Export-ModuleMember -Function Run-ClosingCase
+}
+$closingCases=@('empty','new-install','file-change','registry-change','prepared')
+$closingResults=[Collections.Generic.List[object]]::new()
+try{foreach($caseName in $closingCases){$closingResults.Add((& $closingModule {param($n) Run-ClosingCase $n} $caseName))}}finally{Remove-Module -ModuleInfo $closingModule -Force -ErrorAction SilentlyContinue}
+$oldTokens=$null;$oldErrors=$null;$oldAst=[Management.Automation.Language.Parser]::ParseInput($legacyReadStateSource,[ref]$oldTokens,[ref]$oldErrors)
+if($oldErrors.Count){throw ('Fixed 1.6.7 coordinator parse error: '+$oldErrors[0].Message)}
+$oldStateNode=@($oldAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-State'},$true))
+if($oldStateNode.Count -ne 1){throw 'Fixed 1.6.7 Read-State was not found.'}
+$oldModule=New-Module -Name ('UpgradeOldClosing_'+[guid]::NewGuid().ToString('N')) -ArgumentList $oldStateNode[0].Extent.Text -ScriptBlock {
+ param($definition);. ([scriptblock]::Create($definition));function Full([string]$path){[IO.Path]::GetFullPath($path).TrimEnd('\')};function No-Links([string]$path){};function Private-Directory([string]$path){};function Check-Target([string]$path,[bool]$recorded=$false){return $path}
+ function Run-OldClosingCase([string]$root){$script:operationRoot=Join-Path $root 'Operations';$script:Operation=Join-Path $script:operationRoot ([guid]::NewGuid().ToString('N'));$script:sid='S-1-5-21-100-100-100-1001';$script:elevated=$false;$script:state=$null;[IO.Directory]::CreateDirectory($script:Operation)|Out-Null;[IO.File]::WriteAllText((Join-Path $script:Operation 'closing.json'),'{}');$failed=$false;$message='';try{Read-State $script:Operation}catch{$failed=$true;$message=$_.Exception.Message};Remove-Item -LiteralPath $root -Recurse -Force;[pscustomobject]@{Rejected=$failed;Message=$message;StateFileCreated=$false}}
+ Export-ModuleMember -Function Run-OldClosingCase
+}
+$oldRoot=Join-Path $env:TEMP ('tunhotspot-old-closing-'+[guid]::NewGuid().ToString('N'));$oldResult=& $oldModule {param($root) Run-OldClosingCase $root} $oldRoot;Remove-Module -ModuleInfo $oldModule -Force -ErrorAction SilentlyContinue
+if(-not $oldResult.Rejected){throw 'Fixed 1.6.7 Read-State accepted a Closing-only operation.'}
 [pscustomobject]@{Success=$true;Checks=$results.Count;PowerShell=$PSVersionTable.PSVersion.ToString();CoordinatorSHA256=(Get-FileHash -LiteralPath $coordinator -Algorithm SHA256).Hash.ToLowerInvariant();Runtime='Memory fixtures and production AST functions only';LiveCimCalls=0;LiveProcessActions=0;Cases=$results} | ConvertTo-Json -Depth 6
